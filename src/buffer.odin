@@ -43,7 +43,6 @@ Buffer :: struct {
 	tabs:       bool, // indent with tabs
 	indent:     int,  // spaces per indent
 	single:     bool, // UI field: one line
-	drawn:      [2]f32, // where the text starts on screen
 }
 
 buffer_init :: proc(b: ^Buffer) {

@@ -191,7 +191,8 @@ handle_event :: proc(ev: ^NS.Event) {
 
 popup_menu :: proc(items: []string) -> int { // index or -1
 	if win.headless {
-		append(&test_access, strings.concatenate({"menu ", strings.join(items, ", ", context.temp_allocator)}))
+		delete(test_menu)
+		test_menu = strings.join(items, ", ")
 		for s, i in items do if s != "" && s == test_pick do return i
 		return -1
 	}
@@ -278,7 +279,7 @@ move_to_trash :: proc(path: string) -> bool {
 id :: NS.id
 SEL :: ObjC.SEL
 
-// What AppKit calls by itself (a new appearance, the emoji picker, VoiceOver in a menu) comes without an event, and
+// What AppKit calls by itself (a new appearance, the emoji picker) comes without an event, and
 // the loop goes on sleeping.
 redraw :: proc() {
 	win.redraw = true
@@ -394,28 +395,6 @@ make_view_class :: proc() -> ObjC.Class {
 		redraw()
 		return true
 	}), "c@:@@")
-
-	// VoiceOver, see access.odin
-	add(cls, "accessibilityChildren", rawptr(proc "c" (self: id, cmd: SEL) -> ^NS.Array {
-		context = win.ctx
-		access_item(self)
-		return access_children(0)
-	}), "@@:")
-	add(cls, "accessibilityFocusedUIElement", rawptr(proc "c" (self: id, cmd: SEL) -> id {
-		context = win.ctx
-		access_item(self)
-		it := focused_item()
-		return it == nil ? self : access_object(it.id, it.role)
-	}), "@@:")
-	add(cls, "accessibilityHitTest:", rawptr(proc "c" (self: id, cmd: SEL, p: CG.Point) -> id {
-		context = win.ctx
-		access_item(self)
-		#reverse for it in items do if !it.away {
-			r := screen_rect(it.r)
-			if p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height do return access_object(it.id, it.role)
-		}
-		return self
-	}), "@@:{CGPoint=dd}")
 
 	// NSTextInputClient: what dead keys, accents and input methods need
 	add(cls, "insertText:replacementRange:", rawptr(proc "c" (self: id, cmd: SEL, s: id, r: NS._NSRange) {
@@ -699,7 +678,6 @@ main :: proc() {
 			win.redraw = false
 			frame_build()
 			gfx_present(false)
-			access_tick()
 			#partial switch win.cursor {
 			case .Arrow: NS.Cursor.arrowCursor()->set()
 			case .IBeam: NS.Cursor.IBeamCursor()->set()

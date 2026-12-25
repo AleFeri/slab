@@ -63,8 +63,8 @@ but not in `vendor` or `node_modules`.
 
 ## Good to know
 
-Colors follow the system: light or dark, and stronger with Increase Contrast. Everything works with the keyboard alone, and
-is described to VoiceOver. A divider moves with the arrows once ⇥ is on it; ↩ or a double click puts it back.
+Colors follow the system: light or dark, and stronger with Increase Contrast. Everything works with the keyboard alone.
+A divider moves with the arrows once ⇥ is on it; ↩ or a double click puts it back.
 
 The branch in the status bar switches branches. Type a name that does not exist to create it.
 
@@ -81,7 +81,7 @@ Replace All changes files that are not open directly on disk, in the background;
 - `main.odin` window, events, startup. `gfx.odin` glyph atlas and the renderer, which draws on the CPU into an IOSurface:
   a full frame takes 1–2 ms, and a Metal device alone cost more memory and startup time.
 - `ui.odin` builds the whole frame from scratch each time something changes; nothing runs while idle.
-- `items.odin` what is on screen, for Tab, the lists and tooltips. `access.odin` gives the same to VoiceOver.
+- `items.odin` what is on screen, for Tab, the lists and tooltips.
 - `app.odin` state and commands. `buffer.odin` text and undo. `highlight.odin` a hand-written highlighter.
 - `project.odin` background jobs: git, search, file list, file watching. `diff.odin` line and word diffs.
 - `test.odin` runs `test/*.txt` through the same input and drawing code, without a window.

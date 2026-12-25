@@ -461,6 +461,7 @@ draw_char :: proc(font: Font_Id, s: string, x, base: f32, color: Color, room: f3
 // Draws one line vertically centered in [y, y+h]. What does not fit before max_x becomes an ellipsis, at the
 // end or, for the names of files, in front of the last characters. Returns the end x.
 text :: proc(font: Font_Id, s: string, x, y, h: f32, color: Color, max_x: f32 = max(f32), middle := false) -> f32 {
+	when ODIN_DEBUG do if win.headless do append(&test_texts, s)
 	base := baseline(font, y, h)
 	pen := x * gfx.scale
 	limit := max_x == max(f32) ? max_x : max_x*gfx.scale

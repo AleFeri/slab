@@ -114,7 +114,6 @@ app: struct {
 	notice_bad:   bool, // something failed
 	notice_shown: int, // bytes. The rest is what git said, for Copy
 	notice_copied: bool,
-	notice_new:    bool, // VoiceOver says it, also when it is the same as the last one
 }
 
 test_clipboard: string
@@ -332,7 +331,6 @@ notify :: proc(s: string, bad := false, stay := false, more := "") { // a failur
 	app.notice_shown = len(s)
 	app.notice_bad = bad
 	app.notice_copied = false
-	app.notice_new = true
 	app.notice_until = {}
 	if !bad && !stay do app.notice_until = time.tick_add(time.tick_now(), 8 * time.Second)
 	win.redraw = true
@@ -835,7 +833,6 @@ find_step :: proc(dir: int) {
 		d.picked = hit.side
 		d.anchor, d.cursor = hit.at, hit.at + len(needle)
 		d.follow = true
-		diff_tell(d)
 		return
 	}
 	if b == nil do return

@@ -3,7 +3,7 @@ size 1200 760
 wait
 view git
 wait
-expect-access AXButton Commit All +press
+expect-item Button Commit All
 sh git config pull.rebase false; git clone -q ../remote.git ../other; cd ../other; git config user.name T; git config user.email t@e.com; sed -i '' 's/limit = 10/limit = 99/' src/app.ts; git commit -qam "Other limit"; git push -q
 sh git add -A; git commit -qm "Mine"
 wait
@@ -12,7 +12,7 @@ wait
 expect-item Button Resolve Conflict
 expect-item Button Branch main, merging
 expect-menu Sync off
-expect-said Both sides changed the same files\nResolve those marked with C and stage them to go on.
+expect-notice Both sides changed the same files\nResolve those marked with C and stage them to go on.
 key esc
 wait
 # commit shows where, and says what to do
@@ -26,7 +26,7 @@ wait
 changes src/app.ts
 wait
 expect-tab app.ts
-expect-line 8 162 162+0 <<<<<<< HEAD
+expect-cursor 2 tabs, byte 162
 # staging it with the markers of git still in it asks first
 stage src/app.ts
 wait
@@ -106,7 +106,7 @@ sync
 wait
 expect-item Button Resolve Conflict
 confirm yes
-access-press Abort
+use Abort
 wait
 expect-item Button Branch main
 expect-file b.txt ours\n
@@ -122,14 +122,14 @@ sh echo changed > README.md
 wait
 commit
 wait
-expect-said Continue Rebase failed\nGoing on needs all changes to be staged. Stage or discard the others first.
+expect-notice Continue Rebase failed\nGoing on needs all changes to be staged. Stage or discard the others first.
 sh git checkout -q README.md
 wait
 message Theirs after all
 commit
 wait
 # on to the next commit
-expect-said Both sides changed the same files\nResolve those marked with C and stage them to go on.
+expect-notice Both sides changed the same files\nResolve those marked with C and stage them to go on.
 expect-item Button Resolve Conflict
 sh git checkout -q --ours b.txt; git add b.txt
 wait
@@ -145,13 +145,13 @@ sh echo mine again > b.txt; git rm -q a.txt; git commit -qam "Delete a"
 wait
 sync
 wait
-expect-said Both sides changed the same files\nResolve those marked with C and stage them to go on.
+expect-notice Both sides changed the same files\nResolve those marked with C and stage them to go on.
 changes a.txt
 wait
-expect-said You deleted a.txt and the other side changed it.\nStage it to keep it, or delete it and stage that.
+expect-notice You deleted a.txt and the other side changed it.\nStage it to keep it, or delete it and stage that.
 changes b.txt
 wait
-expect-said The other side deleted b.txt and you changed it.\nStage it to keep it, or delete it and stage that.
+expect-notice The other side deleted b.txt and you changed it.\nStage it to keep it, or delete it and stage that.
 stage b.txt
 wait
 sh rm a.txt
@@ -177,7 +177,7 @@ wait
 commit
 wait
 expect-tab c.txt
-expect-said The other side deleted c.txt and you changed it.\nStage it to keep it, or delete it and stage that.
+expect-notice The other side deleted c.txt and you changed it.\nStage it to keep it, or delete it and stage that.
 sh git merge --abort; git reset -q --hard origin/main; git config pull.rebase true
 wait
 
@@ -186,7 +186,7 @@ sh cd ../other; git pull -q; echo theirs > d.txt; git commit -qam "Their d"; git
 wait
 sync
 wait
-expect-said Both sides changed the same files\nResolve those marked with C and stage them to go on.
+expect-notice Both sides changed the same files\nResolve those marked with C and stage them to go on.
 sh git checkout -q --ours d.txt; git add d.txt; echo x > scratch.txt
 wait
 # what was said about the conflict goes when it is solved outside too
@@ -220,13 +220,13 @@ sync
 wait
 commit
 wait
-expect-said Both sides renamed or deleted d.txt.\nStage it, then keep the file with the name you want.
+expect-notice Both sides renamed or deleted d.txt.\nStage it, then keep the file with the name you want.
 changes mine.txt
 wait
-expect-said Only your side has a file named mine.txt.\nStage it to keep it, or delete it and stage that.
+expect-notice Only your side has a file named mine.txt.\nStage it to keep it, or delete it and stage that.
 changes theirs.txt
 wait
-expect-said Only the other side has a file named theirs.txt.\nStage it to keep it, or delete it and stage that.
+expect-notice Only the other side has a file named theirs.txt.\nStage it to keep it, or delete it and stage that.
 confirm yes
 stage d.txt
 wait
@@ -249,8 +249,11 @@ sh echo changed > src/app.ts
 wait
 sync
 wait
-expect-said Sync Changes failed\nA pull that rebases needs all changes to be committed. Commit or discard them first.
+expect-notice Sync Changes failed\nA pull that rebases needs all changes to be committed. Commit or discard them first.
 # trying again and failing the same way is said again
+key esc
+wait
+expect-notice 
 sync
 wait
-expect-said Sync Changes failed\nA pull that rebases needs all changes to be committed. Commit or discard them first.
+expect-notice Sync Changes failed\nA pull that rebases needs all changes to be committed. Commit or discard them first.

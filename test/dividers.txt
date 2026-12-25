@@ -1,0 +1,58 @@
+# the dividers move with the arrow keys, return puts them back
+size 1000 640
+view git
+wait
+expect-side 340
+focus Sidebar Edge
+expect-focus Splitter Sidebar Edge
+key left 2
+expect-side 372
+key right 3
+expect-side 324
+key enter
+expect-side 340
+# not further than it can go
+key left 40
+expect-side 580
+key enter
+focus Changes and Graph
+expect-focus Splitter Changes and Graph
+key down
+key enter
+expect-splits 0.00 0.00
+
+# a toggle changes from its button and from the menu bar, and the keyboard stays in the field
+open src/app.ts
+wait
+key cmd+f
+type value
+wait
+use Match Case
+expect-item Toggle Match Case on
+expect-focus Field Find
+menu Match_Case
+wait
+expect-item Toggle Match Case
+
+# what the palette and find say when there is nothing
+type zzz
+wait
+expect-text No matches
+key esc
+key cmd+p
+type zzz
+wait
+expect-text No matching files
+key esc
+
+# a row far down in a long list, then its file
+sh mkdir many; for i in $(seq -w 1 300); do echo $i > many/f$i.txt; done
+view files
+wait
+use many, untracked
+wait
+key down 50
+expect-focus Row f050.txt, untracked
+key enter
+wait
+expect-tab f050.txt

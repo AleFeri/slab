@@ -39,19 +39,12 @@ Diff :: struct {
 	jump:    int, // to the next or the previous one
 	at:      int, // the row of the last one
 	follow:  bool, // scroll to the cursor
-	heard:   [2][dynamic]int, // where the lines of each side are in spoken
 	shown:   time.Tick, // since when it is waited for
-	spoken:  Buffer, // both sides in one text, for VoiceOver
 }
 
 diff_free :: proc(d: ^Diff) {
 	diff_clear(d)
 	for l in d.lists do delete(l)
-	delete(d.spoken.text)
-	for h in d.heard do delete(h)
-	delete(d.spoken.lines)
-	delete(d.spoken.states)
-	delete(d.spoken.nest)
 	for &s in d.side {
 		delete(s.lines)
 		delete(s.states)
@@ -73,7 +66,6 @@ diff_clear :: proc(d: ^Diff) {
 	}
 	for &l in d.lists do clear(&l)
 	d.rows = nil
-	clear(&d.spoken.text)
 }
 
 // The row of a line of one side, and the line of the other side there. Fillers belong to the line above.
@@ -124,7 +116,6 @@ diff_key :: proc(d: ^Diff, k: Key, page: int) -> bool {
 		d.anchor, d.cursor = b.anchor, b.cursor
 	}
 	d.follow = true
-	diff_tell(d)
 	return true
 }
 
@@ -148,34 +139,6 @@ diff_find :: proc(d: ^Diff, needle: string) -> (hits: [dynamic]Diff_Hit, before,
 		}
 	}
 	return
-}
-
-// Moves the cursor of what VoiceOver reads to the one in the diff.
-diff_tell :: proc(d: ^Diff) {
-	if len(d.spoken.text) == 0 do return
-	s := &d.side[d.picked]
-	for p, i in ([2]int{d.anchor, d.cursor}) {
-		line := line_index(s.lines[:], p)
-		at := min(d.heard[d.picked][line] + p - s.lines[line], len(d.spoken.text))
-		if i == 0 do d.spoken.anchor = at
-		else do d.spoken.cursor = at
-	}
-}
-
-// And back: VoiceOver moved its cursor.
-diff_heard :: proc(d: ^Diff) {
-	b := &d.spoken
-	at, on: [2]int // of the anchor and the cursor, and their sides
-	for p, i in ([2]int{b.anchor, b.cursor}) {
-		line := line_index(b.lines[:], min(p, len(b.text) - 1)) // after the last newline is still the last line
-		end := line + 1 < len(b.lines) ? b.lines[line + 1] : len(b.text)
-		for h, side in d.heard do for from, n in h do if from >= b.lines[line] && from < end {
-			at[i], on[i] = min(d.side[side].lines[n] + max(p - from, 0), len(d.side[side].text)), side // before it is "Added: "
-		}
-	}
-	d.picked, d.cursor = on[1], at[1]
-	d.anchor = on[0] == on[1] ? at[0] : at[1] // only one side has a selection
-	d.follow = true
 }
 
 side_line :: proc(s: ^Diff_Side, i: int) -> string {
@@ -239,30 +202,6 @@ diff_set :: proc(d: ^Diff, left, right: []u8) {
 	}
 	d.stacked = false
 	d.rows = d.lists[0][:]
-}
-
-diff_spoken :: proc(d: ^Diff) -> ^Buffer {
-	b := &d.spoken
-	if len(b.text) > 0 || len(d.rows) == 0 do return b
-	if len(b.lines) == 0 do buffer_init(b)
-	for &h, side in d.heard do resize(&h, len(d.side[side].lines))
-	for i := 0; i < len(d.rows); {
-		end := i + 1
-		if d.rows[i].changed do for end < len(d.rows) && d.rows[end].changed do end += 1
-		for side in 0 ..< (d.rows[i].changed ? 2 : 1) do for row in d.rows[i:end] {
-			n := side == 0 ? row.l : row.r
-			if n < 0 do continue
-			if row.changed do append(&b.text, side == 0 ? "Removed: " : "Added: ")
-			else do d.heard[1][row.r] = len(b.text)
-			d.heard[side][n] = len(b.text)
-			append(&b.text, side_line(&d.side[side], n))
-			append(&b.text, '\n')
-		}
-		i = end
-	}
-	index_lines(b.text[:], &b.lines)
-	diff_tell(d)
-	return b
 }
 
 // Myers' greedy diff. Marks the lines of a and b that are common, in order.

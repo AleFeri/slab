@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/.." && ./build.sh debug || exit 1
 export GIT_EDITOR=false GIT_SEQUENCE_EDITOR=false # the app has to bring its own
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-all="edit keys access git conflicts files replace repos changes nested"
+all="edit keys dividers git conflicts files replace repos changes nested"
 for t in $all; do (
 	folder=/work; [ $t = nested ] && folder=
 	fixture=test/fixture.sh; case $t in repos|changes|nested) fixture=test/fixture-repos.sh;; esac

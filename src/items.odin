@@ -1,14 +1,14 @@
 package slab
 
 // What is on screen: while it is drawn, everything that can be used says where it is, what it is called and
-// what state it is in. Tooltips, Tab, the keys of the lists and VoiceOver work from this.
+// what state it is in. Tooltips, Tab and the keys of the lists work from this.
 
 import "core:fmt"
 import "core:hash"
 import "core:math"
 import "core:time"
 
-Role :: enum u8 {Button, Toggle, Tab, Row, Field, Text, Label, Splitter}
+Role :: enum u8 {Button, Toggle, Tab, Row, Field, Text, Splitter}
 Fold :: enum u8 {None, Open, Closed}
 Item :: struct {
 	r:          Rect,    // the visible part
@@ -16,12 +16,9 @@ Item :: struct {
 	role:       Role,
 	label, tip: string,
 	on, off:    bool,
-	quiet:      bool,    // a label that is not read out when it appears
 	menu:       bool,    // has one on the right button
 	fold:       Fold,
-	level:      int,     // of a row in its tree, or where a divider is, in percent
-	least, most: int,    // where a divider can be
-	away:       bool,    // a row out of view, only there for VoiceOver
+	level:      int,     // of a row in its tree
 	row:        int,     // in the list of the sidebar, also for the buttons on a row; -1 elsewhere, -2 and down in the palette
 	focus:      Focus,   // of a field
 	buf:        ^Buffer, // of a field or the text
@@ -48,17 +45,16 @@ items_clear :: proc() {
 add_item :: proc(r: Rect, label: string, role := Role.Button, tip := "", on := false, off := false, loc := #caller_location) -> ^Item {
 	@(static) hidden: Item
 	seen := intersect(r, gfx.clip)
-	away := seen.w < 4 || seen.h < 4
-	if away && !(access.on && role == .Row) do return &hidden
+	if seen.w < 4 || seen.h < 4 do return &hidden
 	id := u64(loc.line) << 32 | u64(hash.fnv32a(transmute([]u8)tip, hash.fnv32a(transmute([]u8)label)) ~ u32(item_row + 1)*0x9e37_79b1)
-	append(&items, Item{r = away ? r : seen, away = away, id = id, role = role, label = keep(label), tip = keep(tip), on = on, off = off, row = item_row})
+	append(&items, Item{r = seen, id = id, role = role, label = keep(label), tip = keep(tip), on = on, off = off, row = item_row})
 	return &items[len(items) - 1]
 }
 
 focused_item :: proc() -> ^Item {
 	for &it in items do switch app.focus {
 	case .Control: if it.id == app.control do return &it
-	case .List: if it.role == .Row && !it.away && it.row >= 0 && it.row == app.row[app.view] do return &it
+	case .List: if it.role == .Row && it.row >= 0 && it.row == app.row[app.view] do return &it
 	case .Editor: if it.role == .Text do return &it
 	case .Find, .Replace, .Search, .Search_With, .Commit, .Palette: if it.role == .Field && it.focus == app.focus do return &it
 	}
@@ -91,7 +87,7 @@ focus_item :: proc(it: ^Item) {
 focus_step :: proc(dir: int) {
 	cursor := app.row[app.view]
 	seen := false
-	for it in items do if it.role == .Row && !it.away && it.row == cursor do seen = true
+	for it in items do if it.role == .Row && it.row == cursor do seen = true
 	if !seen {
 		app.row_reveal = true
 		frame_build()
@@ -101,7 +97,7 @@ focus_step :: proc(dir: int) {
 	for _ in items {
 		i = (i + dir + len(items)) % len(items)
 		it := &items[i]
-		if it.off || it.role == .Label || it.row >= 0 && it.row != cursor do continue
+		if it.off || it.row >= 0 && it.row != cursor do continue
 		focus_item(it)
 		return
 	}
@@ -186,7 +182,7 @@ focus_ui :: proc() {
 		else {
 			was := app.focus
 			app.focus = .Editor
-			if was == .Control do for &other in items do if !other.off && other.role != .Row && other.role != .Label && inside(other.r, {app.control_at.x + app.control_at.w*0.5, app.control_at.y + app.control_at.h*0.5}) {
+			if was == .Control do for &other in items do if !other.off && other.role != .Row && inside(other.r, {app.control_at.x + app.control_at.w*0.5, app.control_at.y + app.control_at.h*0.5}) {
 				focus_item(&other)
 			}
 		}
@@ -200,7 +196,7 @@ focus_ui :: proc() {
 tip_ui :: proc() {
 	SOON :: 500 * time.Millisecond
 	at: ^Item
-	#reverse for &it in items do if it.role != .Label && !it.away && inside(it.r, input.mouse) {
+	#reverse for &it in items do if inside(it.r, input.mouse) {
 		at = &it
 		break
 	}
