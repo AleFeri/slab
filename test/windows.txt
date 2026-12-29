@@ -1,0 +1,140 @@
+# opened in shop. ../ is the folder with all repositories
+wait
+expect-windows shop*
+view git
+# opening another folder leaves this one alone, and the same one twice is not possible
+open ../shop-api
+wait
+expect-windows shop shop-api*
+expect-repo shop-api
+expect-counts shop-api=1
+open ../shop
+wait
+expect-windows shop* shop-api
+expect-counts shop=0
+open ../shop-api
+wait
+expect-windows shop shop-api*
+
+# a file goes to the window of its project
+open ../shop/src/index.ts
+wait
+expect-windows shop* shop-api
+expect-tab index.ts
+expect needle in shop\n
+type mine 
+open ../shop-api/README.md
+wait
+expect-windows shop shop-api*
+expect-tab README.md
+
+# each has its own tabs, undo and view
+key cmd+`
+expect-windows shop* shop-api
+expect-tab index.ts
+expect mine needle in shop\n
+expect-cursor 1 tabs, byte 5
+key cmd+z
+expect needle in shop\n
+key cmd+shift+z
+key cmd+shift+`
+expect-windows shop shop-api*
+expect-tab README.md
+
+# a search in each at the same time: neither stops the other
+key cmd+shift+f
+type needle
+sleep 300
+tick
+key cmd+`
+key cmd+shift+f
+type needle
+wait
+expect-found src/index.ts
+key cmd+`
+expect-found src/index.ts
+
+# a commit shows in its own window, also when another is in front
+view git
+message From shop-api
+sh git add -A
+wait
+commit
+key cmd+`
+wait
+expect-repo shop
+key cmd+`
+wait
+expect-counts shop-api=0
+expect-state changes=0 ahead=1 hits=1 notice=
+
+# the innermost project gets the file
+open ..
+wait
+expect-windows shop shop-api work*
+open shop/src/shop.ts
+wait
+expect-windows shop* shop-api work
+expect-tab shop.ts
+key cmd+shift+`
+open site/one.txt
+wait
+expect-windows shop shop-api work*
+expect-tab one.txt
+
+# the list has the one before first
+key ctrl+r
+wait
+expect-list work shop shop-api
+key enter
+expect-windows shop* shop-api work
+key ctrl+r
+type api
+wait
+expect-list shop-api
+key enter
+expect-windows shop shop-api* work
+
+# closing saves, and the one before is in front again
+key end
+type !
+key cmd+shift+w
+expect-windows shop* work
+sh grep -q ! ../shop-api/README.md
+# it is still in the list
+key ctrl+r
+wait
+expect-list shop work shop-api
+type api
+wait
+key enter
+wait
+expect-windows shop work shop-api*
+expect-tab README.md
+
+# all of them are back after a restart, and the same one is in front
+key cmd+shift+`
+expect-windows shop work* shop-api
+restart
+expect-windows work* shop-api shop
+expect-tab one.txt
+key cmd+`
+expect-tab README.md
+key cmd+`
+expect-tab shop.ts
+
+# closing while its jobs run
+open ../site
+wait
+view git
+sh true
+key cmd+shift+w
+wait
+expect-windows work shop-api shop*
+key cmd+shift+w
+key cmd+shift+w
+expect-windows work*
+# the last one is quitting
+key cmd+shift+w
+restart
+expect-windows work*

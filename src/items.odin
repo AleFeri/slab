@@ -23,22 +23,18 @@ Item :: struct {
 	focus:      Focus,   // of a field
 	buf:        ^Buffer, // of a field or the text
 }
-items: [dynamic]Item
 item_row := -1 // for what is added next
-
-@(private = "file") texts: [64*1024]u8 // of the labels. They are also read between frames
-@(private = "file") texts_used: int
 
 @(private = "file")
 keep :: proc(s: string) -> string {
-	n := copy(texts[texts_used:], s)
-	defer texts_used += n
-	return string(texts[texts_used:][:n])
+	n := copy(win.texts[win.texts_used:], s)
+	defer win.texts_used += n
+	return string(win.texts[win.texts_used:][:n])
 }
 
 items_clear :: proc() {
-	clear(&items)
-	texts_used = 0
+	clear(&win.items)
+	win.texts_used = 0
 	item_row = -1
 }
 
@@ -47,12 +43,12 @@ add_item :: proc(r: Rect, label: string, role := Role.Button, tip := "", on := f
 	seen := intersect(r, gfx.clip)
 	if seen.w < 4 || seen.h < 4 do return &hidden
 	id := u64(loc.line) << 32 | u64(hash.fnv32a(transmute([]u8)tip, hash.fnv32a(transmute([]u8)label)) ~ u32(item_row + 1)*0x9e37_79b1)
-	append(&items, Item{r = seen, id = id, role = role, label = keep(label), tip = keep(tip), on = on, off = off, row = item_row})
-	return &items[len(items) - 1]
+	append(&win.items, Item{r = seen, id = id, role = role, label = keep(label), tip = keep(tip), on = on, off = off, row = item_row})
+	return &win.items[len(win.items) - 1]
 }
 
 focused_item :: proc() -> ^Item {
-	for &it in items do switch app.focus {
+	for &it in win.items do switch app.focus {
 	case .Control: if it.id == app.control do return &it
 	case .List: if it.role == .Row && it.row >= 0 && it.row == app.row[app.view] do return &it
 	case .Editor: if it.role == .Text do return &it
@@ -87,16 +83,16 @@ focus_item :: proc(it: ^Item) {
 focus_step :: proc(dir: int) {
 	cursor := app.row[app.view]
 	seen := false
-	for it in items do if it.role == .Row && it.row == cursor do seen = true
+	for it in win.items do if it.role == .Row && it.row == cursor do seen = true
 	if !seen {
 		app.row_reveal = true
 		frame_build()
 	}
 	at := focused_item()
-	i := at != nil ? int(uintptr(at) - uintptr(&items[0]))/size_of(Item) : dir > 0 ? -1 : 0
-	for _ in items {
-		i = (i + dir + len(items)) % len(items)
-		it := &items[i]
+	i := at != nil ? int(uintptr(at) - uintptr(&win.items[0]))/size_of(Item) : dir > 0 ? -1 : 0
+	for _ in win.items {
+		i = (i + dir + len(win.items)) % len(win.items)
+		it := &win.items[i]
 		if it.off || it.row >= 0 && it.row != cursor do continue
 		focus_item(it)
 		return
@@ -157,7 +153,7 @@ list_key :: proc(k: Key) -> bool {
 				row^ = i
 				break
 			}
-		} else do #reverse for other in items do if other.role == .Row && other.row < it.row && other.level < it.level {
+		} else do #reverse for other in win.items do if other.role == .Row && other.row < it.row && other.level < it.level {
 			row^ = other.row
 			break
 		}
@@ -182,7 +178,7 @@ focus_ui :: proc() {
 		else {
 			was := app.focus
 			app.focus = .Editor
-			if was == .Control do for &other in items do if !other.off && other.role != .Row && inside(other.r, {app.control_at.x + app.control_at.w*0.5, app.control_at.y + app.control_at.h*0.5}) {
+			if was == .Control do for &other in win.items do if !other.off && other.role != .Row && inside(other.r, {app.control_at.x + app.control_at.w*0.5, app.control_at.y + app.control_at.h*0.5}) {
 				focus_item(&other)
 			}
 		}
@@ -196,7 +192,7 @@ focus_ui :: proc() {
 tip_ui :: proc() {
 	SOON :: 500 * time.Millisecond
 	at: ^Item
-	#reverse for &it in items do if inside(it.r, input.mouse) {
+	#reverse for &it in win.items do if inside(it.r, input.mouse) {
 		at = &it
 		break
 	}
@@ -221,7 +217,7 @@ tip_ui :: proc() {
 	if at.role == .Row do r.x, r.y = at.r.x - w - 8, at.r.y - 1
 	else if at.row >= 0 { // over its own row and not the next one, in front of the buttons there
 		r.x = at.r.x
-		for it in items do if it.row == at.row && it.role == .Button do r.x = min(r.x, it.r.x)
+		for it in win.items do if it.row == at.row && it.role == .Button do r.x = min(r.x, it.r.x)
 		r.x, r.y = r.x - w - 6, at.r.y - 1
 	}
 	else if r.y + r.h > gfx.size.y - 4 do r.y = at.r.y - r.h - 5

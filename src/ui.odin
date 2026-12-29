@@ -352,7 +352,7 @@ field_ui :: proc(b: ^Buffer, r: Rect, focus: Focus, hint: string) {
 	if on {
 		app.caret = {in_.x + cx - b.scroll.x, top + f32(cl)*FIELD_LINE - b.scroll.y, 1, FIELD_LINE}
 		if win.marked != "" do marked_ui(FONT_UI)
-		else do fill(app.caret, theme.caret)
+		else if win == mac.front do fill(app.caret, theme.caret)
 	}
 }
 
@@ -420,9 +420,8 @@ tab_repo :: proc(tab: Tab) -> string {
 TAB_TEXT :: 200 // the longest name, wider ones lose their middle
 
 tabs_ui :: proc(r: Rect) {
-	@(static) width_was: f32 // the active tab stays in view when the window, the sidebar or the zoom changes
-	if r.w != width_was do app.tab_reveal = true
-	width_was = r.w
+	if r.w != app.tabs_w do app.tab_reveal = true // the active tab stays in view when the window, the sidebar or the zoom changes
+	app.tabs_w = r.w
 	r := r
 	if len(app.tabs) == 0 do return
 	fill(r, theme.panel)
@@ -497,10 +496,10 @@ welcome_ui :: proc(r: Rect) {
 	Line :: struct {image, label, keys: string}
 	lines := []Line{
 		{"doc.text", "Go to File", "⌘P"}, {"magnifyingglass", "Search in Files", "⇧⌘F"}, {"arrow.triangle.branch", "Source Control", "⌃⇧G"},
-		{"sidebar.right", app.side_hidden ? "Show Sidebar" : "Hide Sidebar", "⌘B"}, {"folder", "Switch Repository", "⌘R"},
+		{"sidebar.right", app.side_hidden ? "Show Sidebar" : "Hide Sidebar", "⌘B"}, {"macwindow.on.rectangle", "Switch Project", "⌃R"}, {"folder", "Switch Repository", "⌘R"},
 	}
 	if app.root == "" do lines = nil
-	else if !app.multi do lines = lines[:4]
+	else if !app.multi do lines = lines[:5]
 	LINE :: 30
 	w := min(f32(320), r.w - 32)
 	x := math.round(r.x + (r.w - w)*0.5)
@@ -515,6 +514,7 @@ welcome_ui :: proc(r: Rect) {
 	if app.root == "" {
 		if button("Open a File or Folder…", {x + 10, y + 4, w - 20, 30}, keys = "⌘O") do win.open_dialog = true
 		if button("Open Remote…", {x + 10, y + 42, w - 20, 30}, keys = "⇧⌘O") do open_palette(.Remotes)
+		if button("Switch Project…", {x + 10, y + 80, w - 20, 30}, keys = "⌃R") do open_palette(.Projects)
 		return
 	}
 	fill({x + 10, y, w - 20, 1}, theme.border)
@@ -535,7 +535,8 @@ welcome_ui :: proc(r: Rect) {
 			app.focus = .Search
 		case i == 2: show_view(.Git)
 		case i == 3: app.side_hidden = !app.side_hidden
-		case i == 4: open_palette(.Repos)
+		case i == 4: open_palette(.Projects)
+		case i == 5: open_palette(.Repos)
 		}
 	}
 }
@@ -752,12 +753,11 @@ editor_ui :: proc(b: ^Buffer, r: Rect) {
 	}
 	pad: f32 // room above the first line, so that a match is never behind the panel
 	if app.find_open do pad = clamp(find_ui(r), 0, max(r.h - 4*gfx.line_h, 0)) // takes its clicks first, drawn again on top below
-	@(static) pad_was: f32
-	if pad > pad_was && b.scroll.y <= 0 { // the panel opened over the first lines
+	if pad > app.find_pad && b.scroll.y <= 0 { // the panel opened over the first lines
 		room := int((r.w - min(f32(480), r.w - 32) - 16 - gutter_width(len(b.lines)))/gfx.cell)
 		for l in 0 ..< min(int(pad/gfx.line_h) + 1, len(b.lines)) do if s := line_string(b, l); col_of(s, len(s)) > room do b.scroll.y = -pad
 	}
-	pad_was = pad
+	app.find_pad = pad
 
 	old := push_clip(r); defer gfx.clip = old
 	lh, cell := gfx.line_h, gfx.cell
@@ -900,7 +900,7 @@ editor_ui :: proc(b: ^Buffer, r: Rect) {
 			if focus {
 				app.caret = caret
 				if win.marked != "" do marked_ui(FONT_CODE)
-				else do fill(caret, theme.caret)
+				else if win == mac.front do fill(caret, theme.caret)
 			}
 			if app.blame != nil && app.blame.ok && app.blame.message != "" && app.blame.n == l + 1 && !b.dirty {
 				end := x0 + f32(col_of(s, len(s)) + 4)*cell
@@ -1061,6 +1061,8 @@ row_menu :: proc(it: ^Item, r: Rect, menu: Menu, dir, name: string) {
 	app.row[app.view] = item_row
 }
 
+Find_Known :: struct {b: ^Buffer, lo, size, edit_at, group: int, needle: u32, match_case: bool} // a big file is only searched again when something changed
+
 find_ui :: proc(r: Rect, draw := false) -> f32 { // the height it covers
 	d := active_diff() // which can't be changed, so there is nothing to replace, and has the panel above it
 	w := min(f32(480), r.w - (d != nil ? 8 : 32))
@@ -1068,13 +1070,13 @@ find_ui :: proc(r: Rect, draw := false) -> f32 { // the height it covers
 	p := Rect{r.x + r.w - w - (d != nil ? 4 : 16), d != nil ? r.y : r.y + 6, w, narrow ? d != nil ? 70 : 132 : d != nil ? 40 : 70}
 	if d != nil && app.focus == .Replace do app.focus = .Find
 	saved := input
-	quads, known := gfx.quad_count, len(items)
+	quads, known := gfx.quad_count, len(win.items)
 	if draw do input.pressed = false
 	defer {
 		if draw do input = saved
 		else {
 			gfx.quad_count = quads
-			resize(&items, known)
+			resize(&win.items, known)
 			if inside(p, input.mouse) do input.pressed, input.scroll = false, {}
 		}
 	}
@@ -1087,21 +1089,20 @@ find_ui :: proc(r: Rect, draw := false) -> f32 { // the height it covers
 	x := narrow ? p.x + 14 : p.x + fw + 16
 	top := narrow ? p.y + 38 : p.y + 8 // of the arrows
 	low := narrow ? p.y + 101 : p.y + 38
-	@(static) found, at: int // by the last frame
+	found, at := app.find_found, app.find_at // by the last frame
+	defer app.find_found, app.find_at = found, at
 	if draw {
 		b := active_buffer()
 		needle := string(app.find.text[:])
 		if !app.match_case do needle = strings.to_lower(needle, context.temp_allocator)
 		lo, hi := selection(b != nil ? b : &app.find)
-		Known :: struct {b: ^Buffer, lo, size, edit_at, group: int, needle: u32, match_case: bool}
-		@(static) known: Known // a big file is only searched again when something changed
 		if d != nil {
-			known = {}
+			app.find_known = {}
 			hits, before, after := diff_find(d, needle)
 			lo, hi = diff_selection(d)
 			found, at = min(len(hits), 1000), after == before + 1 && hi - lo == len(needle) ? after : 0
-		} else if now := (Known{b, lo, len(b.text), b.edit_at, b.group, hash.fnv32a(app.find.text[:]), app.match_case}); now != known {
-			known = now
+		} else if now := (Find_Known{b, lo, len(b.text), b.edit_at, b.group, hash.fnv32a(app.find.text[:]), app.match_case}); now != app.find_known {
+			app.find_known = now
 			found, at = 0, 0
 			for i := find_next(b.text[:], needle, 0, app.match_case); i >= 0 && found < 1000; i = find_next(b.text[:], needle, i + len(needle), app.match_case) {
 				found += 1
@@ -2093,7 +2094,7 @@ graph_ui :: proc(r: Rect) {
 palette_ui :: proc() {
 	if app.pal_dirty do palette_update()
 	w := min(f32(620), gfx.size.x - 40)
-	list_mode := app.pal_mode == .Files || app.pal_mode == .Branches || app.pal_mode == .Repos || app.pal_mode == .Remotes
+	list_mode := app.pal_mode == .Files || app.pal_mode == .Branches || app.pal_mode == .Repos || app.pal_mode == .Remotes || app.pal_mode == .Projects
 	SHOWN :: 14
 	PAL_ROW :: 24
 	typed := strings.trim_space(string(app.pal.text[:]))
@@ -2114,6 +2115,7 @@ palette_ui :: proc() {
 			note = fmt.tprintf("Connecting to %s…", host_label(h))
 		}
 	case .Repos: hint, note = "Switch to a repository", "No matching repositories"
+	case .Projects: hint, note = "Switch to a project", "No matching projects"
 	case .Branches: hint, note = "Switch to a branch, or type a new name", app.branches == nil ? "Listing branches…" : "No other branches"
 	case .New_File: hint = fmt.tprintf("New file in %s", base_name(app.pal_path))
 	case .New_Folder: hint = fmt.tprintf("New folder in %s", base_name(app.pal_path))
@@ -2150,6 +2152,9 @@ palette_ui :: proc() {
 			case .Repos:
 				if s := item.repo.status; s != nil do more = len(s.changes) == 0 ? s.branch_shown : fmt.tprintf("%s, %d changed", s.branch_shown, len(s.changes))
 				if item.repo == app.git do more = more == "" ? "current" : fmt.tprintf("%s, current", more)
+			case .Projects:
+				more = project_place(item.path)
+				if w := window_with(item.path); w != nil do more = fmt.tprintf("%s, %s", more, w == win ? "current" : "open")
 			case .Remotes:
 				more = item.more
 				if item.create do label = fmt.tprintf("Open “%s” and keep it in this list", typed)

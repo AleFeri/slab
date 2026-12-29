@@ -40,7 +40,7 @@ KEY_RIGHT :: 124
 KEY_DOWN :: 125
 KEY_UP :: 126
 
-input: struct {
+Input :: struct {
 	mouse:          [2]f32,
 	scroll:         [2]f32,
 	down:           bool,
@@ -52,28 +52,22 @@ input: struct {
 	mods:           Mods,
 }
 
-win: struct {
+// What the windows share. The rest is in Window, see windows.odin.
+mac: struct {
 	app:       ^NS.Application,
-	window:    ^NS.Window,
-	view:      ^NS.View,
+	view_class: ObjC.Class,
+	menu_target: ^NS.View, // also the delegate of the app. In no window, so that all of them can close
 	ctx:       runtime.Context,
-	redraw:    bool,
-	quit:      bool,
-	wake_at:   time.Tick, // next time the loop must run without input; zero is never
-	marked:    string,    // uncommitted input method text
-	cursor:    enum {Arrow, IBeam, Resize, Resize_Down},
+	windows:   [dynamic]^Window, // in the order they were opened, never empty
+	front:     ^Window, // has the keyboard, or had it last
+	uses:      int,     // counts the times that changed
+	state_dir: string,
+	pointer:   ^Window, // the mouse was there last
+	restore:   [dynamic]string, // projects still to open at the start
+	projects:  [dynamic]string, // that were open once, the latest first
 	menu_pick: int,
 	headless:  bool,
 	wake_pending: bool,
-	drag_window: bool, // asked for by a click on the title bar
-	open_dialog: bool,
-	link:      ^CA.DisplayLink, // ticks with the display while something scrolls
-	linked:    bool,   // it runs: frames wait for the next tick
-	ticked:    bool,
-	idle:      int,    // ticks since the last movement
-	pad:       [2]f32, // pixels still to go, from a trackpad
-	wheel:     [2]f32, // and from the clicks of a mouse wheel
-	part:      [2]f32, // of a pixel, too little to show yet
 }
 
 fatal :: proc(msg: string) -> ! {
@@ -89,10 +83,15 @@ wake_in :: proc(d: time.Duration) {
 
 // Safe from any thread.
 wake_main :: proc() {
-	if win.app == nil || sync.atomic_exchange(&win.wake_pending, true) do return
+	if mac.app == nil || sync.atomic_exchange(&mac.wake_pending, true) do return
 	NS.scoped_autoreleasepool()
 	ev := NS.Event.otherEventWithType(.ApplicationDefined, {}, {}, 0, 0, nil, 0, 0, 0)
-	win.app->postEvent(ev, false)
+	mac.app->postEvent(ev, false)
+}
+
+window_of :: proc "contextless" (view: id) -> ^Window { // nil before it is all there
+	for w in mac.windows do if w.view != nil && id(w.view) == view do return w
+	return nil
 }
 
 // Builds the quads for the current state. Mouse edges are consumed by the first build.
@@ -136,14 +135,30 @@ handle_event :: proc(ev: ^NS.Event) {
 		k := gfx.backing/gfx.scale
 		return {f32(p.x)*k, gfx.size.y - f32(p.y)*k}
 	}
-	input.mods = mods_from(ev->modifierFlags())
-	mine := ev->window() == win.window
-	#partial switch ev->type() {
-	case .ApplicationDefined:
-		sync.atomic_store(&win.wake_pending, false)
+	if ev->type() == .ApplicationDefined {
+		sync.atomic_store(&mac.wake_pending, false)
 		return
+	}
+	w: ^Window
+	for o in mac.windows do if o.window != nil && o.window == ev->window() do w = o
+	if w == nil { // of a panel, or of none
+		mac.app->sendEvent(ev)
+		return
+	}
+	enter(w)
+	input.mods = mods_from(ev->modifierFlags())
+	#partial switch ev->type() {
+	case .LeftMouseDown, .RightMouseDown, .OtherMouseDown, .MouseMoved, .ScrollWheel:
+		if old := mac.pointer; old != w {
+			if old != nil { // nothing is under the mouse there any more
+				old.input.mouse = {-1, -1}
+				old.redraw = true
+			}
+			mac.pointer = w
+		}
+	}
+	#partial switch ev->type() {
 	case .KeyDown:
-		if !mine do break
 		win.redraw = true
 		chars := ev->charactersIgnoringModifiers()->odinString()
 		key := Key{code = ev->keyCode(), mods = input.mods}
@@ -152,7 +167,7 @@ handle_event :: proc(ev: ^NS.Event) {
 		if win.marked == "" {
 			if handle_key(key) do return
 			if .Cmd in key.mods {
-				win.app->mainMenu()->performKeyEquivalent(ev)
+				mac.app->mainMenu()->performKeyEquivalent(ev)
 				return
 			}
 			if .Ctrl in key.mods || (key.r >= 0xF700 && key.r <= 0xF8FF) || key.r < ' ' || key.r == 0x7f do return
@@ -160,7 +175,6 @@ handle_event :: proc(ev: ^NS.Event) {
 		win.view->inputContext()->handleEvent(ev)
 		return
 	case .LeftMouseDown, .LeftMouseUp, .RightMouseDown, .OtherMouseDown:
-		if !mine do break
 		input.mouse = mouse_pos(ev)
 		app.by_key = false
 		#partial switch ev->type() {
@@ -183,12 +197,10 @@ handle_event :: proc(ev: ^NS.Event) {
 			return
 		}
 	case .MouseMoved, .LeftMouseDragged, .MouseExited:
-		if !mine do break
 		input.mouse = mouse_pos(ev)
 		app.by_key = false
 		win.redraw = true
 	case .ScrollWheel:
-		if !mine do break
 		input.mouse = mouse_pos(ev)
 		d := [2]f32{f32(ev->scrollingDeltaX()), f32(ev->scrollingDeltaY())}*gfx.backing
 		if ev->hasPreciseScrollingDeltas() do win.pad += d
@@ -202,14 +214,17 @@ handle_event :: proc(ev: ^NS.Event) {
 			win.link->setPaused(false)
 		}
 	}
-	win.app->sendEvent(ev)
+	mac.app->sendEvent(ev)
 }
 
 // Once per refresh of the display while something scrolls. Events come at their own pace: with a frame for each, some
 // refreshes would show two steps and others none. So each tick goes a part of the way that is left. That is most of it
 // for a trackpad, which has to stay with the finger, and less for a wheel, whose clicks are far apart.
 scroll_tick :: proc "c" (self: id, cmd: SEL, link: ^CA.DisplayLink) {
-	context = win.ctx
+	context = mac.ctx
+	w := window_of(self)
+	if w == nil do return
+	enter(w)
 	win.idle += 1
 	dt := f32(link->targetTimestamp() - link->timestamp())
 	ease :: proc(left: ^[2]f32, k: f32) {
@@ -241,7 +256,7 @@ scroll_tick :: proc "c" (self: id, cmd: SEL, link: ^CA.DisplayLink) {
 }
 
 popup_menu :: proc(items: []string) -> int { // index or -1
-	if win.headless {
+	if mac.headless {
 		delete(test_menu)
 		test_menu = strings.join(items, ", ")
 		for s, i in items do if s != "" && s == test_pick do return i
@@ -261,16 +276,16 @@ popup_menu :: proc(items: []string) -> int { // index or -1
 		menu->addItem(item)
 		item->release()
 	}
-	win.menu_pick = -1
+	mac.menu_pick = -1
 	k := gfx.scale/gfx.backing
 	menu->popUpMenuPositioningItem(nil, {CG.Float(input.mouse.x*k), CG.Float((gfx.size.y - input.mouse.y)*k)}, win.view)
 	input.down = false
-	return win.menu_pick
+	return mac.menu_pick
 }
 
 // lost: there is no way back, so ↩ alone does not do it
 confirm :: proc(title, detail, action: string, lost := false) -> bool {
-	if win.headless do return test_confirm
+	if mac.headless do return test_confirm
 	a := NS.Alert.alloc()->init()
 	defer a->release()
 	a->setMessageText(nsstr(title))
@@ -283,6 +298,10 @@ confirm :: proc(title, detail, action: string, lost := false) -> bool {
 	}
 	a->addButtonWithTitle(NS.AT("Cancel"))
 	input.down = false
+	if win.window != nil && win != mac.front { // show what the question is about
+		window_active(win)
+		win.window->makeKeyAndOrderFront(nil)
+	}
 	defer win.window->makeKeyWindow() // AppKit leaves none, and the menu without its keys
 	return a->runModal() == 1000
 }
@@ -293,13 +312,13 @@ nsstr :: proc(s: string) -> ^NS.String {
 }
 
 clipboard_get :: proc() -> string {
-	if win.headless do return test_clipboard
+	if mac.headless do return test_clipboard
 	s := NS.Pasteboard.generalPasteboard()->stringForType(NS.PasteboardTypeString)
 	return s == nil ? "" : strings.clone(s->odinString(), context.temp_allocator)
 }
 
 clipboard_set :: proc(s: string) {
-	if win.headless {
+	if mac.headless {
 		delete(test_clipboard)
 		test_clipboard = strings.clone(s)
 		return
@@ -310,7 +329,7 @@ clipboard_set :: proc(s: string) {
 }
 
 choose_folder :: proc() -> string {
-	if win.headless do return ""
+	if mac.headless do return ""
 	p := NS.OpenPanel.openPanel()
 	p->setCanChooseDirectories(true)
 	p->setCanChooseFiles(true)
@@ -324,7 +343,7 @@ move_to_trash :: proc(path: string) -> bool {
 		_, err := call(h, "trash", there)
 		return err == nil
 	}
-	if win.headless do return os.rename(path, session_path(base_name(path))) == nil
+	if mac.headless do return os.rename(path, session_path(base_name(path))) == nil
 	ok, _ := NS.FileManager.defaultManager()->trashItemAtURL(NS.URL.fileURLWithPath(nsstr(path)), nil)
 	return bool(ok)
 }
@@ -344,7 +363,8 @@ redraw :: proc() {
 theme_follow :: proc() { // as the system has it now
 	dark := strings.contains(win.window->effectiveAppearance()->name()->odinString(), "Dark")
 	theme_set(dark, bool(NS.Workspace.sharedWorkspace()->accessibilityDisplayShouldIncreaseContrast()))
-	redraw()
+	for w in mac.windows do w.redraw = true
+	wake_main()
 }
 
 make_view_class :: proc() -> ObjC.Class {
@@ -356,11 +376,13 @@ make_view_class :: proc() -> ObjC.Class {
 	add(cls, "acceptsFirstResponder", rawptr(yes), "c@:")
 	add(cls, "wantsUpdateLayer", rawptr(yes), "c@:")
 	add(cls, "setFrameSize:", rawptr(proc "c" (self: id, cmd: SEL, size: CG.Size) {
-		context = win.ctx
+		context = mac.ctx
 		Super :: struct {receiver: id, class: ObjC.Class}
 		s := Super{self, ObjC.objc_getClass("NSView")}
 		(proc "c" (s: ^Super, cmd: SEL, size: CG.Size))(rawptr(ObjC.objc_msgSendSuper))(&s, cmd, size)
-		if win.view == nil do return
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
 		fit_window()
 		live := bool(win.view->inLiveResize())
 		if !live {
@@ -372,34 +394,42 @@ make_view_class :: proc() -> ObjC.Class {
 	}), "v@:{CGSize=dd}")
 	add(cls, "scrollTick:", rawptr(scroll_tick), "v@:@")
 	add(cls, "viewDidChangeBackingProperties", rawptr(proc "c" (self: id, cmd: SEL) {
-		context = win.ctx
-		if win.view == nil do return
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
 		fit_window()
 		redraw()
 	}), "v@:")
 	add(cls, "viewDidChangeEffectiveAppearance", rawptr(proc "c" (self: id, cmd: SEL) {
-		context = win.ctx
-		if win.view == nil do return
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
 		theme_follow()
 	}), "v@:")
 	add(cls, "displayOptionsChanged:", rawptr(proc "c" (self: id, cmd: SEL, note: id) {
-		context = win.ctx
+		context = mac.ctx
+		enter(mac.front)
 		if win.view != nil do theme_follow()
 	}), "v@:@")
 	menu_key :: proc "c" (self: id, cmd: SEL, item: ^NS.MenuItem) {
-		context = win.ctx
+		context = mac.ctx
+		enter(mac.front)
 		handle_key(menu_keys[item->tag()])
 		redraw()
 	}
 	add(cls, "menuCommand:", rawptr(proc "c" (self: id, cmd: SEL, item: ^NS.MenuItem) {
-		context = win.ctx
+		context = mac.ctx
+		enter(mac.front)
 		command(Command(item->tag()))
 		redraw()
 	}), "v@:@")
 	for name in ([]cstring{"menuKey:", "undo:", "redo:", "cut:", "copy:", "paste:", "selectAll:"}) do add(cls, name, rawptr(menu_key), "v@:@")
 	add(cls, "validateMenuItem:", rawptr(proc "c" (self: id, cmd: SEL, item: ^NS.MenuItem) -> bool {
-		if !win.window->isKeyWindow() do return false // a panel is open
-		context = win.ctx
+		enter(mac.front)
+		if win.window == nil || !win.window->isKeyWindow() do return false // a panel is open
+		context = mac.ctx
 		if item->action() == intrinsics.objc_find_selector("menuCommand:") {
 			c := Command(item->tag())
 			if c == .Match_Case do item->setState(app.match_case ? 1 : 0)
@@ -421,32 +451,47 @@ make_view_class :: proc() -> ObjC.Class {
 			else do item->setTitle(diff ? NS.AT("Next Change") : NS.AT("Find Next"))
 		}
 		if k.r == 'f' && .Shift not_in k.mods do item->setTitle(active_diff() != nil ? NS.AT("Find in Diff") : NS.AT("Find in File"))
-		if k.r == 'w' do item->setTitle(len(app.tabs) > 0 ? NS.AT("Close Tab") : NS.AT("Close Window"))
+		if k.r == 'w' && .Shift not_in k.mods do item->setTitle(len(app.tabs) > 0 ? NS.AT("Close Tab") : NS.AT("Close Window"))
 		if k.r == 'b' do item->setTitle(app.side_hidden ? NS.AT("Show Sidebar") : NS.AT("Hide Sidebar"))
 		return key_applies(k)
 	}), "c@:@")
 	add(cls, "menuPick:", rawptr(proc "c" (self: id, cmd: SEL, item: ^NS.MenuItem) {
-		win.menu_pick = int(item->tag())
+		mac.menu_pick = int(item->tag())
 	}), "v@:@")
 
 	// window and app delegate
 	add(cls, "windowShouldClose:", rawptr(proc "c" (self: id, cmd: SEL, sender: id) -> bool {
-		win.quit = true
-		context = win.ctx
+		context = mac.ctx
+		if w := window_of(self); w != nil do w.close = true
 		wake_main()
 		return false
 	}), "c@:@")
+	add(cls, "windowDidBecomeKey:", rawptr(proc "c" (self: id, cmd: SEL, n: id) {
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
+		if w != mac.front {
+			window_active(w)
+			windows_save()
+		}
+		if w.unseen do on_activate()
+		redraw()
+	}), "v@:@")
 	add(cls, "applicationShouldTerminate:", rawptr(proc "c" (self: id, cmd: SEL, sender: id) -> uint {
-		context = win.ctx
+		context = mac.ctx
 		return app_shutdown() ? 1 : 0
 	}), "Q@:@")
 	add(cls, "applicationDidBecomeActive:", rawptr(proc "c" (self: id, cmd: SEL, n: id) {
-		context = win.ctx
+		context = mac.ctx
+		for w in mac.windows do w.unseen = true // those look when they get the keyboard
+		enter(mac.front)
 		on_activate()
 		redraw()
 	}), "v@:@")
 	add(cls, "application:openURLs:", rawptr(proc "c" (self: id, cmd: SEL, app: id, urls: ^NS.Array) { // files, or ssh://
-		context = win.ctx
+		context = mac.ctx
+		enter(mac.front)
 		for i in 0 ..< urls->count() {
 			url := (^NS.URL)(urls->object(i))
 			s := url->absoluteString()->odinString()
@@ -463,25 +508,38 @@ make_view_class :: proc() -> ObjC.Class {
 
 	// NSTextInputClient: what dead keys, accents and input methods need
 	add(cls, "insertText:replacementRange:", rawptr(proc "c" (self: id, cmd: SEL, s: id, r: NS._NSRange) {
-		context = win.ctx
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
 		set_marked("")
 		insert_text(string_from_input(s))
 		redraw()
 	}), "v@:@{_NSRange=QQ}")
 	add(cls, "setMarkedText:selectedRange:replacementRange:", rawptr(proc "c" (self: id, cmd: SEL, s: id, sel, r: NS._NSRange) {
-		context = win.ctx
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
 		set_marked(string_from_input(s))
 		redraw()
 	}), "v@:@{_NSRange=QQ}{_NSRange=QQ}")
 	add(cls, "unmarkText", rawptr(proc "c" (self: id, cmd: SEL) {
-		context = win.ctx
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return
+		enter(w)
 		if win.marked != "" do redraw()
 		set_marked("")
 	}), "v@:")
-	add(cls, "hasMarkedText", rawptr(proc "c" (self: id, cmd: SEL) -> bool {return win.marked != ""}), "c@:")
+	add(cls, "hasMarkedText", rawptr(proc "c" (self: id, cmd: SEL) -> bool {
+		w := window_of(self)
+		return w != nil && w.marked != ""
+	}), "c@:")
 	add(cls, "markedRange", rawptr(proc "c" (self: id, cmd: SEL) -> NS._NSRange {
-		if win.marked == "" do return {NS.UInteger(max(int)), 0}
-		return {0, NS.UInteger(len(win.marked))}
+		w := window_of(self)
+		if w == nil || w.marked == "" do return {NS.UInteger(max(int)), 0}
+		return {0, NS.UInteger(len(w.marked))}
 	}), "{_NSRange=QQ}@:")
 	add(cls, "selectedRange", rawptr(proc "c" (self: id, cmd: SEL) -> NS._NSRange {return {0, 0}}), "{_NSRange=QQ}@:")
 	add(cls, "doCommandBySelector:", rawptr(proc "c" (self: id, cmd, sel: SEL) {}), "v@::")
@@ -489,7 +547,10 @@ make_view_class :: proc() -> ObjC.Class {
 	add(cls, "attributedSubstringForProposedRange:actualRange:", rawptr(proc "c" (self: id, cmd: SEL, r: NS._NSRange, a: rawptr) -> id {return nil}), "@@:{_NSRange=QQ}^{_NSRange=QQ}")
 	add(cls, "characterIndexForPoint:", rawptr(proc "c" (self: id, cmd: SEL, p: CG.Point) -> uint {return 0}), "Q@:{CGPoint=dd}")
 	add(cls, "firstRectForCharacterRange:actualRange:", rawptr(proc "c" (self: id, cmd: SEL, r: NS._NSRange, a: rawptr) -> CG.Rect {
-		context = win.ctx
+		context = mac.ctx
+		w := window_of(self)
+		if w == nil do return {}
+		enter(w)
 		c := app.caret // where the candidate window goes
 		return screen_rect(c)
 	}), "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
@@ -528,14 +589,14 @@ make_menu :: proc() {
 	}
 	press :: proc(m: ^NS.Menu, title: cstring, key: cstring, mods: Mods = {.Cmd}, action: cstring = "menuKey:") {
 		it := item(m, title, action, key, mods) // the standard actions also reach the fields of a panel
-		if action == "menuKey:" do it->setTarget(NS.id(win.view))
+		if action == "menuKey:" do it->setTarget(NS.id(mac.menu_target))
 		it->setTag(NS.Integer(len(menu_keys)))
 		c := string(key)[0]
 		append(&menu_keys, Key{code = c == '\t' ? KEY_TAB : 0xFFFF, r = rune(c), mods = mods})
 	}
 	run :: proc(m: ^NS.Menu, title: cstring, c: Command) {
 		it := item(m, title, "menuCommand:", "")
-		it->setTarget(NS.id(win.view))
+		it->setTarget(NS.id(mac.menu_target))
 		it->setTag(NS.Integer(c))
 	}
 	sub :: proc(bar: ^NS.Menu, title: cstring) -> ^NS.Menu {
@@ -562,6 +623,7 @@ make_menu :: proc() {
 	line(m)
 	press(m, "Save", "s")
 	press(m, "Close Tab", "w")
+	press(m, "Close Project", "w", {.Cmd, .Shift})
 	run(m, "Close Other Tabs", .Close_Others)
 	run(m, "Close All Tabs", .Close_All)
 	press(m, "Reopen Closed Tab", "t", {.Cmd, .Shift})
@@ -608,6 +670,7 @@ make_menu :: proc() {
 	press(m, "Go to File…", "p")
 	press(m, "Go to Line…", "g", {.Ctrl})
 	press(m, "Switch Repository…", "r")
+	press(m, "Switch Project…", "r", {.Ctrl})
 	line(m)
 	press(m, "Next Tab", "\t", {.Ctrl})
 	press(m, "Previous Tab", "\t", {.Ctrl, .Shift})
@@ -629,11 +692,94 @@ make_menu :: proc() {
 	m = sub(bar, "Window")
 	item(m, "Minimize", "performMiniaturize:", "m")
 	item(m, "Zoom", "performZoom:", "")
-	win.app->setMainMenu(bar)
+	line(m)
+	press(m, "Next Project", "`")
+	press(m, "Previous Project", "`", {.Cmd, .Shift})
+	mac.app->setWindowsMenu(m)
+	mac.app->setMainMenu(bar)
+}
+
+// Gives the window in hand a real one, not shown yet. The first is made while a thread still draws what will be in it.
+window_make :: proc(early: ^thread.Thread = nil) {
+	screen := NS.Screen.mainScreen()->visibleFrame()
+	w := NS.Window.alloc()->initWithContentRect(screen, {.Titled, .Closable, .Miniaturizable, .Resizable, .FullSizeContentView}, .Buffered, false)
+	w->setReleasedWhenClosed(false)
+	w->setTitleVisibility(.Hidden)
+	w->setTitlebarAppearsTransparent(true)
+	w->setTabbingMode(.Disallowed)
+	w->setMinSize({600, 400})
+	w->setAcceptsMouseMovedEvents(true)
+	view := (^NS.View)(ObjC.class_createInstance(mac.view_class, 0))->initWithFrame({{0, 0}, w->contentLayoutRect().size})
+	if early != nil do thread.destroy(early) // waits for it
+
+	if app.frame != "" do w->setFrameFromString(nsstr(app.frame))
+	else if mac.front == win || mac.front.window == nil do w->setFrameUsingName_(NS.AT("slab"))
+	else {
+		f := mac.front.window->frame()
+		f.origin.x += 24
+		f.origin.y -= 24
+		w->setFrame(f, false)
+	}
+	gfx.layer = CA.Layer.layer()
+	gfx.layer->setOpaque(true)
+	gfx.layer->setContentsGravity(CA.GravityTopLeft)
+	view->setLayer(gfx.layer)
+	view->setWantsLayer(true)
+	w->setContentView(view)
+	w->setDelegate((^NS.WindowDelegate)(view))
+	win.window, win.view = w, view
+	win.link = intrinsics.objc_send(^CA.DisplayLink, view, "displayLinkWithTarget:selector:", id(view), intrinsics.objc_find_selector("scrollTick:"))
+	intrinsics.objc_send(nil, win.link, "retain")
+	win.link->setPaused(true)
+	win.link->addToRunLoop(NS.RunLoop.mainRunLoop(), NS.DefaultRunLoopMode)
+	fit_window()
+	w->makeFirstResponder(view)
+	window_title()
+	win.redraw = true
+}
+
+window_unmake :: proc() {
+	if win.window == nil do return
+	w, view := win.window, win.view
+	win.window, win.view = nil, nil // from here on nothing it calls finds us
+	win.link->invalidate()
+	intrinsics.objc_send(nil, win.link, "release")
+	w->setDelegate(nil)
+	w->close()
+	w->release()
+	view->release()
+	win.link, gfx.layer = nil, nil
+}
+
+window_title :: proc() { // it is only in the menu and in Mission Control, we draw our own
+	if win.window != nil do win.window->setTitle(nsstr(project_name(app.root)))
+}
+
+window_draw :: proc() {
+	win.redraw, win.ticked = false, false
+	frame_build()
+	gfx_present(false)
+	switch win.show {
+	case .No:
+	case .Front:
+		if win.window->isMiniaturized() do win.window->deminiaturize(nil)
+		win.window->makeKeyAndOrderFront(nil)
+	case .Behind:
+		i, _ := slice.linear_search(mac.windows[:], win)
+		under := i > 0 ? mac.windows[i - 1].window : nil
+		win.window->orderWindow(.Below, under != nil ? under->windowNumber() : 0)
+	}
+	win.show = .No
+	if win == mac.pointer do switch win.cursor {
+	case .Arrow: NS.Cursor.arrowCursor()->set()
+	case .IBeam: NS.Cursor.IBeamCursor()->set()
+	case .Resize: NS.Cursor.resizeLeftRightCursor()->set()
+	case .Resize_Down: NS.Cursor.resizeUpDownCursor()->set()
+	}
 }
 
 main :: proc() {
-	win.ctx = context
+	mac.ctx = context
 	args := os.args[1:]
 	script: string
 	target: string
@@ -645,13 +791,14 @@ main :: proc() {
 			target = args[i]
 		}
 	}
-	win.headless = script != ""
+	mac.headless = script != ""
 	is_main = true
 
 	{
 		NS.scoped_autoreleasepool()
-		gfx_init(CA.Layer.layer())
-		if win.headless {
+		gfx_init()
+		mac.front = window_new()
+		if mac.headless {
 			app_init(target)
 			test_run(script)
 			return
@@ -669,92 +816,80 @@ main :: proc() {
 				w, _, h := strings.partition(string(s), " ")
 				size = {f32(parse_uint(w)), f32(parse_uint(h))}
 			}
+			if f := strings.fields(app.frame, context.temp_allocator); len(f) >= 4 do size = {f32(parse_uint(f[2])), f32(parse_uint(f[3]))}
 			if size.x < 100 || size.y < 100 do size = {1440, 900}
 			gfx_fit(size.x, size.y, 2)
 			frame_build()
 			if s := gfx_surface(); s != nil do gfx_draw_surface(s)
 			free_all(context.temp_allocator)
-		}, win.ctx)
+		}, mac.ctx)
 
-		win.app = NS.Application.sharedApplication()
-		win.app->setActivationPolicy(.Regular)
+		mac.app = NS.Application.sharedApplication()
+		mac.app->setActivationPolicy(.Regular)
 
-		screen := NS.Screen.mainScreen()->visibleFrame()
-		win.window = NS.Window.alloc()->initWithContentRect(screen, {.Titled, .Closable, .Miniaturizable, .Resizable, .FullSizeContentView}, .Buffered, false)
-		win.window->setReleasedWhenClosed(false)
-		win.window->setTitleVisibility(.Hidden)
-		win.window->setTitlebarAppearsTransparent(true)
-		win.window->setTabbingMode(.Disallowed)
-		win.window->setMinSize({600, 400})
-			win.window->setAcceptsMouseMovedEvents(true)
-		win.window->setFrameAutosaveName(NS.AT("slab"))
-
-		view := (^NS.View)(ObjC.class_createInstance(make_view_class(), 0))->initWithFrame({{0, 0}, win.window->contentLayoutRect().size})
-		thread.join(early)
-		view->setLayer(gfx.layer)
-		view->setWantsLayer(true)
-		win.window->setContentView(view)
-		win.window->setDelegate((^NS.WindowDelegate)(view))
-		win.app->setDelegate((^NS.ApplicationDelegate)(view))
-		NS.Workspace.sharedWorkspace()->notificationCenter()->addObserver(id(view), intrinsics.objc_find_selector("displayOptionsChanged:"), NS.WorkspaceAccessibilityDisplayOptionsDidChangeNotification, nil)
-		win.view = view
-		win.link = intrinsics.objc_send(^CA.DisplayLink, view, "displayLinkWithTarget:selector:", id(view), intrinsics.objc_find_selector("scrollTick:"))
-		intrinsics.objc_send(nil, win.link, "retain")
-		win.link->setPaused(true)
-		win.link->addToRunLoop(NS.RunLoop.mainRunLoop(), NS.DefaultRunLoopMode)
-
-		fit_window()
-		win.window->makeFirstResponder(view)
-		frame_build()
-		gfx_present(false)
-		win.window->makeKeyAndOrderFront(nil)
+		mac.view_class = make_view_class()
+		window_make(early)
+		mac.pointer = win
+		mac.menu_target = (^NS.View)(ObjC.class_createInstance(mac.view_class, 0))->init()
+		mac.app->setDelegate((^NS.ApplicationDelegate)(mac.menu_target))
+		NS.Workspace.sharedWorkspace()->notificationCenter()->addObserver(id(mac.menu_target), intrinsics.objc_find_selector("displayOptionsChanged:"), NS.WorkspaceAccessibilityDisplayOptionsDidChangeNotification, nil)
+		win.show = .Front
+		window_draw()
 		if t0 := os.get_env("SLAB_T0", context.temp_allocator); t0 != "" { // ./bench.sh
 			intrinsics.objc_send(nil, CA_Transaction, "flush")
 			fmt.eprintfln("%.1f %d %d", f64(time.to_unix_nanoseconds(time.now()) - i64(parse_uint(t0))) / 1e6, int(f32(gfx.px.x)/gfx.backing), int(f32(gfx.px.y)/gfx.backing))
 		}
 		make_menu()
-		win.app->finishLaunching()
-		win.app->activate()
+		mac.app->finishLaunching()
+		mac.app->activate()
+		windows_restore()
 	}
 
 	win.redraw = true
 	forever := NS.Date.distantFuture()
 	past := NS.Date.distantPast()
 	for {
-		if win.quit {
-			if app_shutdown() do break
-			win.quit = false
-			win.redraw = true
-		}
+		window_use(mac.front)
 		NS.scoped_autoreleasepool()
 		until := forever
-		if win.wake_at != {} do until = NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(max(time.duration_seconds(time.tick_diff(time.tick_now(), win.wake_at)), 0)))
-		if win.redraw && (!win.linked || win.ticked) do until = past
-		ev := win.app->nextEventMatchingMask(NS.EventMaskAny, until, NS.DefaultRunLoopMode, true)
+		first: time.Tick
+		for w in mac.windows {
+			if w.wake_at != {} && (first == {} || time.tick_diff(w.wake_at, first) > 0) do first = w.wake_at
+		}
+		if first != {} do until = NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(max(time.duration_seconds(time.tick_diff(time.tick_now(), first)), 0)))
+		for w in mac.windows do if w.close || w.redraw && (!w.linked || w.ticked || w.show != .No) do until = past
+		ev := mac.app->nextEventMatchingMask(NS.EventMaskAny, until, NS.DefaultRunLoopMode, true)
 		for ev != nil {
 			handle_event(ev)
-			ev = win.app->nextEventMatchingMask(NS.EventMaskAny, past, NS.DefaultRunLoopMode, true)
+			if mac.front.show == .Front do break // the next keys are for that one, once it is there
+			ev = mac.app->nextEventMatchingMask(NS.EventMaskAny, past, NS.DefaultRunLoopMode, true)
 		}
-		if win.wake_at != {} && time.tick_diff(win.wake_at, time.tick_now()) >= 0 {
-			win.wake_at = {}
-			win.redraw = true
+		for w in mac.windows do if w.wake_at != {} && time.tick_diff(w.wake_at, time.tick_now()) >= 0 {
+			w.wake_at = {}
+			w.redraw = true
 		}
-		app_tick()
-		if win.open_dialog {
-			win.open_dialog = false
-			input.down = false
-			if p := choose_folder(); p != "" do open_path(p)
-		}
-		if win.redraw && (!win.linked || win.ticked) {
-			win.redraw, win.ticked = false, false
-			frame_build()
-			gfx_present(false)
-			#partial switch win.cursor {
-			case .Arrow: NS.Cursor.arrowCursor()->set()
-			case .IBeam: NS.Cursor.IBeamCursor()->set()
-			case .Resize: NS.Cursor.resizeLeftRightCursor()->set()
-			case .Resize_Down: NS.Cursor.resizeUpDownCursor()->set()
+		apps_tick()
+		for i := 0; i < len(mac.windows); i += 1 {
+			w := mac.windows[i]
+			enter(w)
+			if w.close {
+				w.close = false
+				w.redraw = true
+				if len(mac.windows) == 1 {
+					if app_shutdown() do return
+				} else if window_leave() {
+					window_free(w)
+					i -= 1
+					continue
+				}
 			}
+			if w.open_dialog {
+				w.open_dialog = false
+				input.down = false
+				if p := choose_folder(); p != "" do open_path(p)
+			}
+			if w.window == nil do window_make()
+			if w.redraw && (!w.linked || w.ticked || w.show != .No) do window_draw() // one that is covered gets no ticks
 		}
 		free_all(context.temp_allocator)
 	}

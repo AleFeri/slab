@@ -10,6 +10,7 @@ import "core:image"
 import "core:image/png"
 import "core:os"
 import "core:reflect"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -24,16 +25,23 @@ test_run :: proc(script: string) {
 	data, err := os.read_entire_file(script, context.allocator)
 	if err != nil do fatal("cannot read the script")
 	gfx_fit(1440, 900, 2)
+	windows_restore()
 	failed := 0
 
 	settle :: proc() { // run background jobs to completion
 		deadline := time.tick_add(time.tick_now(), 20 * time.Second)
 		for {
 			NS.scoped_autoreleasepool()
-			app_tick()
-			frame_build()
-			if win.wake_at != {} && time.tick_diff(win.wake_at, time.tick_now()) >= 0 do win.wake_at = {}
-			if jobs.pending == 0 && !app.disk_files && !app.git.stale && !app.git.stale_log && app.search_due == {} && app.blame_due == {} && !(active_buffer() != nil && active_buffer().marks_old) do break
+			apps_tick()
+			busy := false
+			for w in mac.windows {
+				enter(w)
+				frame_build()
+				if win.wake_at != {} && time.tick_diff(win.wake_at, time.tick_now()) >= 0 do win.wake_at = {}
+				b := active_buffer()
+				if app.disk_files || app.git.stale || app.git.stale_log || app.search_due != {} || app.blame_due != {} || b != nil && b.marks_old do busy = true
+			}
+			if !busy && jobs.pending == 0 do break // drawing can start one
 			if time.tick_diff(deadline, time.tick_now()) > 0 do fatal(fmt.tprintf("jobs did not finish: %d pending, disk %v, status %v %v, log %v %v, search %v, blame %v", jobs.pending, app.disk_files, app.git.stale, app.git.running, app.git.stale_log, app.git.log_running, app.search_due != {}, app.blame_due != {}))
 			time.sleep(2 * time.Millisecond)
 		}
@@ -142,7 +150,7 @@ test_run :: proc(script: string) {
 		case "expect-item": // role and label of something on screen, then its state
 			sb := strings.builder_make(context.temp_allocator)
 			found := false
-			for it in items {
+			for it in win.items {
 				s := fmt.tprintf("%v %s%s%s", it.role, it.label, it.on ? " on" : "", it.off ? " off" : "")
 				if s == rest do found = true
 				fmt.sbprintf(&sb, "%s; ", s)
@@ -166,7 +174,7 @@ test_run :: proc(script: string) {
 		case "use", "focus": // what is called so on screen: a click on it, or the keyboard goes there
 			frame_build() // where it is now
 			at: ^Item
-			for &it in items do if it.label == rest do at = &it
+			for &it in win.items do if it.label == rest do at = &it
 			if at == nil do check(n, cmd, "not there", rest, &failed)
 			else if cmd == "use" do press_item(at^)
 			else {
@@ -176,7 +184,7 @@ test_run :: proc(script: string) {
 			frame_build()
 		case "case": app.match_case = rest == "on"
 		case "tick": // one turn of the loop, while the jobs still run
-			app_tick()
+			apps_tick()
 			frame_build()
 		case "theme": theme_set(!strings.has_prefix(rest, "light"), strings.has_suffix(rest, "contrast"))
 		case "view": show_view(rest == "git" ? .Git : rest == "search" ? .Search : .Files)
@@ -189,16 +197,20 @@ test_run :: proc(script: string) {
 		case "discard": ask_discard(rest == "", rest)
 		case "trash": ask_trash(strings.concatenate({app.root, "/", rest}, context.temp_allocator))
 		case "rename": open_palette(.Rename, strings.concatenate({app.root, "/", rest}, context.temp_allocator))
-		case "restart": // quit and start again with the same folder
+		case "restart": // quit and start again
 			app_shutdown()
-			for len(app.tabs) > 0 do close_tab(len(app.tabs) - 1, remember = false)
-			clear(&app.expanded)
-			for r in app.repos do repo_free(r)
-			clear(&app.repos)
-			app.git, app.uses, app.seen_tab = &no_repo, 0, nil
-			repos_scan()
-			session_load()
-			follow_tab()
+			old := slice.clone(mac.windows[:], context.temp_allocator)
+			w := window_new()
+			window_active(w)
+			window_use(w)
+			app_init(rest)
+			for o in old do window_free(o)
+			windows_restore()
+			settle()
+		case "expect-windows": // the projects that are open, * has the keyboard
+			sb := strings.builder_make(context.temp_allocator)
+			for w, i in mac.windows do fmt.sbprintf(&sb, "%s%s%s", i > 0 ? " " : "", project_name(w.app.root), w == mac.front ? "*" : "")
+			check(n, "windows", strings.to_string(sb), rest, &failed)
 		case "expect-cursor":
 			b := active_buffer()
 			check(n, "cursor", fmt.tprintf("%d tabs, byte %d", len(app.tabs), b.cursor), rest, &failed)
@@ -282,6 +294,15 @@ test_run :: proc(script: string) {
 		case:
 			fatal(fmt.tprintf("line %d: unknown command %s", n, cmd))
 		}
+		for i := 0; i < len(mac.windows); i += 1 do if w := mac.windows[i]; w.close { // as the main loop does
+			w.close = false
+			enter(w)
+			if len(mac.windows) > 1 && window_leave() {
+				window_free(w)
+				i -= 1
+			}
+		}
+		window_use(mac.front)
 		free_all(context.temp_allocator)
 	}
 	fmt.println(failed == 0 ? "ok" : fmt.tprintf("%d failed", failed))

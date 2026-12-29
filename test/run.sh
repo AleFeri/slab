@@ -6,10 +6,10 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # "test/run.sh remote" does the same through remote.py, as if the folders were on another computer
 export SLAB_SSH="$PWD/test/ssh.sh"
 prefix=; [ "$1" = remote ] && prefix=ssh://test@here
-all="edit marks keys dividers git conflicts files replace repos changes nested remote"
+all="edit marks keys dividers git conflicts files replace repos changes nested remote windows"
 for t in $all; do (
-	folder=/work; [ $t = nested ] && folder=
-	fixture=test/fixture.sh; case $t in repos|changes|nested|remote) fixture=test/fixture-repos.sh;; esac
+	folder=/work; case $t in nested) folder=;; windows) folder=/work/shop;; esac
+	fixture=test/fixture.sh; case $t in repos|changes|nested|remote|windows) fixture=test/fixture-repos.sh;; esac
 	$fixture "$tmp/slab-fixture-$t" 2>&1
 	mkdir "$tmp/state-$t"
 	set -- "$prefix$tmp/slab-fixture-$t$folder"

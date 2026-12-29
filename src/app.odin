@@ -11,6 +11,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
+import NS "vendor:darwin/AppKit"
 import FS "core:sys/darwin/FSEvents"
 
 AUTOSAVE_DELAY :: time.Second
@@ -23,30 +24,33 @@ Tab :: struct {
 }
 View :: enum {Files, Search, Git}
 Focus :: enum {Editor, Find, Replace, Search, Search_With, Commit, Palette, List, Control} // the rows of the sidebar, or the button app.control
-Palette :: enum {None, Files, Branches, Repos, Remotes, New_File, New_Folder, Rename}
+Palette :: enum {None, Files, Branches, Repos, Remotes, Projects, New_File, New_Folder, Rename}
 Pal_Item :: struct {
 	label: string,
 	score: int,
 	all:   bool, // a file of another repository, the label starts with its name
 	repo:  ^Repo,
 	create: bool, // a branch that is not there yet, a place that is not in the list
-	path:   string, // of a folder on another computer
+	path:   string, // of a project, or a folder on another computer
 	more:   string,
 }
 Menu :: enum {None, Tree, Tab, Change, File, Commit}
 Ask :: enum {None, Discard, Discard_All, Trash, Replace_All, Stage, Abort}
 
-app: struct {
+App :: struct {
 	root:         string, // folder shown
+	want:         string, // the one on another computer that is shown once we are connected
+	frame:        string, // of its window, as AppKit writes it
+	search_gen:   int,    // atomic, older searches stop
 	repos:        [dynamic]^Repo,
 	git:          ^Repo, // the current one, never nil
 	multi:        bool, // the folder is not a repository but holds some
 	uses:         int, // counts switches, for the order of the list
 	seen_tab:     rawptr, // the tab whose repository was last made current
-	state_dir:    string,
 	tabs:         [dynamic]Tab,
 	active:       int,
 	tab_scroll:   f32,
+	tabs_w:       f32, // of the bar in the last frame
 	tab_reveal:   bool,
 	closed:       [dynamic]string,
 	view:         View,
@@ -72,6 +76,9 @@ app: struct {
 
 	find, replace, search, search_with, commit, pal: Buffer, // text fields
 	find_open:    bool,
+	find_pad:     f32, // room above the text for the panel, in the last frame
+	find_known:   Find_Known, // what the next two are about
+	find_found, find_at: int,
 	match_case:   bool,
 	pal_mode:     Palette,
 	pal_path:     string, // folder or file the prompt is about
@@ -124,32 +131,29 @@ app: struct {
 
 test_clipboard: string
 
+// Loads what the first window shows. The other projects that were open go on the list for windows_restore.
 app_init :: proc(target: string) {
-	app.state_dir = strings.concatenate({os.get_env("HOME", context.temp_allocator), "/Library/Application Support/slab"})
-	if d := os.get_env("SLAB_STATE", context.temp_allocator); d != "" do app.state_dir = strings.clone(d)
-	app.side_w = SIDE_W
-	app.git = &no_repo
-	for f in ([]^Buffer{&app.find, &app.replace, &app.search, &app.search_with, &app.commit, &app.pal}) {
-		buffer_init(f)
-		f.single = f != &app.commit
-	}
-	_ = virtual.arena_init_growing(&app.tree_arena, 256*1024)
-
-	path := ""
+	delete(mac.state_dir)
+	if d := os.get_env("SLAB_STATE", context.temp_allocator); d != "" do mac.state_dir = strings.clone(d)
+	else do mac.state_dir = strings.concatenate({os.get_env("HOME", context.temp_allocator), "/Library/Application Support/slab"})
+	path, file := "", ""
 	if p := remote_path(target); p != "" && !os.exists(target) do path = strings.clone(p, context.temp_allocator)
 	else if target != "" do path = real_path(target)
-	else if last, err := os.read_entire_file(session_path("last"), context.temp_allocator); err == nil do path = string(last)
-	if app.zoom == 0 do app.zoom = 1
-	if strings.has_prefix(path, "ssh://") {
-		open_remote(path)
-		return
+	if path != "" && path[0] == '/' && !os.is_dir(path) do path, file = "", path
+	last, _ := os.read_entire_file(session_path("last"), context.temp_allocator)
+	for root in strings.split_lines(string(last), context.temp_allocator) do if strings.has_prefix(root, "ssh://") || root != "" && os.is_dir(root) {
+		append(&mac.restore, strings.clone(root))
+		if file != "" && under(file, root) && len(root) > len(path) do path = root
 	}
-	file := ""
-	if path != "" && !os.is_dir(path) {
-		file = path
-		path = find_repo(path)
+	if file != "" && path == "" do path = find_repo(file)
+	if target == "" && len(mac.restore) > 0 do path = strings.clone(mac.restore[0], context.temp_allocator)
+	for root, i in mac.restore do if root == path {
+		delete(root)
+		ordered_remove(&mac.restore, i)
+		break
 	}
-	if path != "" && os.is_dir(path) do set_root(path)
+	if strings.has_prefix(path, "ssh://") do open_remote(path)
+	else if path != "" && os.is_dir(path) do set_root(path)
 	if file != "" do open_file(file)
 }
 
@@ -179,7 +183,7 @@ set_root :: proc(path: string) {
 		j^ = nil
 	}
 	app.all_loading, app.search_all = false, false
-	sync.atomic_add(&jobs.search_gen, 1) // a search still running belongs to the old folder
+	sync.atomic_store(&app.search_gen, 0) // a search still running belongs to the old folder
 	app.searching = false
 	for r in app.repos do repo_free(r)
 	clear(&app.repos)
@@ -187,6 +191,8 @@ set_root :: proc(path: string) {
 	app.uses, app.seen_tab = 0, nil
 	delete(app.root)
 	app.root = strings.clone(path)
+	delete(app.want)
+	app.want = ""
 	app.tree_scroll, app.git_scroll, app.log_scroll, app.search_scroll = 0, 0, 0, 0
 	repos_scan()
 	session_load()
@@ -194,6 +200,7 @@ set_root :: proc(path: string) {
 	tree_build()
 	repos_pump()
 	watch_start()
+	window_title()
 	win.redraw = true
 }
 
@@ -201,12 +208,23 @@ open_path :: proc(path: string) {
 	app.open_gen += 1 // this instead of what we may be connecting for
 	delete(app.opening)
 	app.opening = ""
-	if p := remote_path(path); p != "" {
-		if under(p, app.root) && !remote_down(p) && !is_dir(p) do open_file(p)
-		else do open_remote(p)
+	p := remote_path(path)
+	if p == "" && os.is_dir(path) {
+		open_folder(path)
+		return
 	}
-	else if os.is_dir(path) do set_root(path)
-	else do open_file(path)
+	file := p != "" ? p : real_path(path)
+	w := window_with(file) // a folder over there, no need to ask
+	if w == nil do w = window_for(file)
+	up := strings.contains(p, "/../") || strings.has_suffix(p, "/..") // only over there they know where that is
+	if p != "" && (w == nil || up || w.app.root != p && (remote_down(p) || is_dir(p))) {
+		open_remote(p)
+		return
+	}
+	if w == nil do w = win
+	else if w != win do window_front(w)
+	enter(w)
+	if w.app.root != file do open_file(file)
 }
 
 active_buffer :: proc() -> ^Buffer {
@@ -360,22 +378,34 @@ save_all :: proc() {
 }
 
 on_activate :: proc() {
+	win.unseen = false
 	app.disk_files = true
 	refresh_git(app.git) // the others are watched, checking them all each time would cost too much
 }
 
 // Runs once per loop turn, after events and before drawing.
-app_tick :: proc() {
-	// finished jobs
+apps_tick :: proc() {
 	done: [dynamic]^Job
 	done.allocator = context.temp_allocator
 	sync.lock(&jobs.mutex)
 	append(&done, ..jobs.done[:])
 	clear(&jobs.done)
 	sync.unlock(&jobs.mutex)
-	for j in done do job_finished(j)
+	for j in done {
+		if j.win.closed do job_orphaned(j)
+		else {
+			enter(j.win)
+			job_finished(j)
+		}
+	}
 	remote_tick()
+	for i := 0; i < len(mac.windows); i += 1 { // a tick can open one
+		enter(mac.windows[i])
+		app_tick()
+	}
+}
 
+app_tick :: proc() {
 	if app.disk_files {
 		app.disk_files = false
 		buffers_reload()
@@ -403,7 +433,7 @@ app_tick :: proc() {
 		if left <= 0 {
 			buffer_save(b)
 			win.redraw = true
-			if win.headless do disk_changed(b.path)
+			if mac.headless do disk_changed(b.path)
 		} else do wake_in(left)
 	}
 	if due(app.search_due, now) do start_search()
@@ -462,7 +492,7 @@ app_tick :: proc() {
 		}
 	}
 
-	if app.git.status != nil && app.git.status.upstream != "" && !win.headless {
+	if app.git.status != nil && app.git.status.upstream != "" && !mac.headless {
 		if app.git.last_fetch == {} || time.tick_diff(app.git.last_fetch, now) >= FETCH_EVERY {
 			if app.op_running == "" {
 				app.git.last_fetch = now
@@ -655,12 +685,13 @@ active_path :: proc() -> string { // of the open file or diff
 // Saves everything. Returns false when the user wants to stay.
 app_shutdown :: proc() -> bool {
 	for sync.atomic_load(&jobs.writing) do time.sleep(time.Millisecond)
-	save_all()
-	for t in app.tabs do if b := t.buf; b != nil && b.dirty {
-		if !confirm(fmt.tprintf("“%s” is not saved", base_name(b.path)), b.conflict ? "It also changed on disk. Overwrite it with your version?" : "The file could not be written. Quit and lose the edits?", b.conflict ? "Overwrite" : "Quit", lost = true) do return false
-		if b.conflict do buffer_save(b, force = true)
+	for w in windows_by_use() {
+		enter(w)
+		if !window_leave() do return false
 	}
-	if app.root != "" do session_save()
+	windows_save()
+	enter(mac.front)
+	if win.window != nil do win.window->saveFrameUsingName(NS.AT("slab")) // for folders that have none yet
 	_ = os.write_entire_file(session_path("size"), transmute([]u8)fmt.tprintf("%d %d", int(f32(gfx.px.x)/gfx.backing), int(f32(gfx.px.y)/gfx.backing)))
 	return true
 }
@@ -683,7 +714,7 @@ open_palette :: proc(mode: Palette, path := "", initial := "") {
 	app.focus = .Palette
 	app.pal_sel, app.pal_scroll = 0, 0
 	app.pal_dirty = true
-	if mode == .Repos do app.pal_sel = 1 // the one before the current one
+	if mode == .Repos || mode == .Projects do app.pal_sel = 1 // the one before the current one
 	delete(app.pal_path)
 	app.pal_path = strings.clone(path)
 	set_field(&app.pal, initial)
@@ -692,6 +723,7 @@ open_palette :: proc(mode: Palette, path := "", initial := "") {
 		app.pal.anchor = app.pal.cursor
 		if app.files == nil do load_files()
 	case .Remotes: remotes_load()
+	case .Projects: projects_load()
 	case .Branches: job_start(job_make(.Branches, app.git.path))
 	case .Rename:
 		name := base_name(path)
@@ -738,6 +770,18 @@ palette_update :: proc() {
 			score := needle == "" ? 0 : fuzzy(needle, r.name)
 			if score >= 0 do append(&app.pal_items, Pal_Item{label = r.name, score = score, repo = r})
 		}
+		slice.stable_sort_by(app.pal_items[:], proc(a, b: Pal_Item) -> bool {return a.score > b.score})
+		app.pal_sel = clamp(app.pal_sel, 0, max(len(app.pal_items) - 1, 0))
+		return
+	}
+	if app.pal_mode == .Projects {
+		needle := strings.to_lower(strings.trim_space(string(app.pal.text[:])), context.temp_allocator)
+		add :: proc(root, needle: string) {
+			score := needle == "" ? 0 : fuzzy(needle, base_name(root))
+			if score >= 0 do append(&app.pal_items, Pal_Item{label = base_name(root), score = score, path = root})
+		}
+		for w in windows_by_use() do if w.app.root != "" do add(w.app.root, needle)
+		for root in mac.projects do if window_with(root) == nil do add(root, needle)
 		slice.stable_sort_by(app.pal_items[:], proc(a, b: Pal_Item) -> bool {return a.score > b.score})
 		app.pal_sel = clamp(app.pal_sel, 0, max(len(app.pal_items) - 1, 0))
 		return
@@ -832,6 +876,7 @@ palette_accept :: proc() {
 			item := app.pal_items[app.pal_sel]
 			open_remote(item.create ? remote_path(s) : item.path, remember = item.create)
 		}
+	case .Projects: if app.pal_sel < len(app.pal_items) do open_path(strings.clone(app.pal_items[app.pal_sel].path, context.temp_allocator))
 	case .New_File, .New_Folder, .Rename:
 		if s == "" do return
 		dir := mode == .Rename ? dir_name(path) : path
@@ -1133,7 +1178,8 @@ key_applies :: proc(k: Key) -> bool {
 	d := active_diff()
 	switch k.r {
 	case 'n', 'p', 'e': return app.root != ""
-	case 'r': return app.multi
+	case 'r': return .Ctrl in k.mods || app.multi
+	case '`': return len(mac.windows) > 1
 	case 's': return b != nil && (b.dirty || b.conflict || b.save_error != nil)
 	case 't': return len(app.closed) > 0
 	case '/': return b != nil && !b.binary && app.focus == .Editor
@@ -1242,7 +1288,12 @@ handle_key :: proc(k: Key) -> bool {
 		app.tab_reveal = true
 		return true
 	}
+	if cmd && k.code == 50 { // the key that has ` on some keyboards, and < on others
+		window_next(shift ? -1 : 1)
+		return true
+	}
 	if ctrl && !cmd do switch k.r {
+	case 'r': open_palette(.Projects); return true
 	case 'g':
 		if shift {
 			show_view(.Git)
@@ -1266,11 +1317,12 @@ handle_key :: proc(k: Key) -> bool {
 		return true
 	case 's':
 		if b != nil do buffer_save(b)
-		if b != nil && win.headless do disk_changed(b.path)
+		if b != nil && mac.headless do disk_changed(b.path)
 		return true
+	case '`', '~': window_next(shift ? -1 : 1); return true
 	case 'w':
-		if len(app.tabs) > 0 do close_tab(app.active)
-		else do win.quit = true
+		if len(app.tabs) > 0 && !shift do close_tab(app.active)
+		else do win.close = true
 		return true
 	case 't':
 		if !shift do break
@@ -1413,7 +1465,7 @@ handle_key :: proc(k: Key) -> bool {
 		}
 	}
 	if k.code == KEY_TAB && app.focus != .Palette && (app.focus != .Editor || b == nil || b.binary || leave) {
-		if len(items) > 0 do focus_step(shift ? -1 : 1)
+		if len(win.items) > 0 do focus_step(shift ? -1 : 1)
 		return true
 	}
 

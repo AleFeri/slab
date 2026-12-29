@@ -7,7 +7,7 @@ cp -R build/slab.app /Applications/
 mkdir -p ~/.local/bin
 cat > ~/.local/bin/slab <<'S'
 #!/bin/sh
-# slab [folder or file, or user@host:folder]; without one, the last folder. Installed by install.sh in the slab repo.
+# slab [folder or file, or user@host:folder]; without one, what was open last. Installed by install.sh in the slab repo.
 app=/Applications/slab.app
 [ $# = 0 ] && exec open -a $app
 case "$1" in

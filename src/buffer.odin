@@ -64,6 +64,11 @@ buffer_init :: proc(b: ^Buffer) {
 }
 
 buffer_free :: proc(b: ^Buffer) {
+	buffer_clear(b)
+	free(b)
+}
+
+buffer_clear :: proc(b: ^Buffer) {
 	for e in b.edits {
 		delete(e.del)
 		delete(e.ins)
@@ -78,7 +83,6 @@ buffer_free :: proc(b: ^Buffer) {
 	delete(b.base_id)
 	delete(b.marks)
 	delete(b.path)
-	free(b)
 }
 
 // Reads a file, turning CRLF into LF when every line uses it. Mixed files keep their \r bytes.

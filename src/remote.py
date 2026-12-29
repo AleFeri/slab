@@ -150,15 +150,14 @@ def op_run(cwd, with_stderr, env_count, *rest):
 		stderr=subprocess.STDOUT if with_stderr == b'1' else subprocess.DEVNULL)
 	return [p.returncode & 255, p.stdout]
 
-newest_search = 0
+newest_search = {} # by folder: two windows can search at the same time
 
 def op_grep(root, number, match_case, needle, names): # as search_files and find_all in project.odin
-	global newest_search
 	number = int(number)
-	newest_search = max(newest_search, number)
+	newest_search[root] = max(newest_search.get(root, 0), number)
 	fields, count = [], 0
 	for index, name in enumerate(names.split(b'\0')):
-		if count >= MAX_HITS or number < newest_search: break
+		if count >= MAX_HITS or number < newest_search[root]: break
 		try: fd = os.open(root + b'/' + name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 		except OSError: continue
 		try:

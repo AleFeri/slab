@@ -315,6 +315,10 @@ open_remote :: proc(path: string, remember := false) {
 	app.open_gen += 1
 	delete(app.opening)
 	app.opening = strings.clone(host_label(h))
+	if app.root == "" {
+		delete(app.want)
+		app.want = strings.clone(path)
+	}
 	j := job_make(.Connect, path)
 	j.gen = app.open_gen
 	if remember do j.what = "remember"
@@ -332,9 +336,19 @@ opened_remote :: proc(j: ^Job) {
 		return
 	}
 	if j.args[1] == "f" {
-		if j.branch != "" && !under(app.root, h.name) do set_root(j.branch)
+		w := window_for(j.args[0])
+		if w == nil do w = j.branch != "" && !under(app.root, h.name) ? open_folder(j.branch) : win
+		else if w != win {
+			window_front(w)
+			if app.root == "" && len(app.tabs) == 0 do win.close = true
+		}
+		enter(w)
 		open_file(j.args[0])
-	} else do set_root(j.args[0])
+	} else if win != mac.front && app.root == "" && window_with(j.args[0]) == nil { // restored, or left meanwhile: it stays behind
+		set_root(j.args[0])
+		if gfx.px.x > 0 do gfx_fit(f32(gfx.px.x)/gfx.backing, f32(gfx.px.y)/gfx.backing, gfx.backing)
+		windows_save()
+	} else do open_folder(j.args[0])
 	if j.what == "remember" { // where it is, for Open Remote
 		data, _ := os.read_entire_file(session_path("remotes"), context.temp_allocator)
 		line := strings.concatenate({len(data) > 0 && data[len(data) - 1] != '\n' ? "\n" : "", j.repo, "\n"}, context.temp_allocator)
@@ -397,21 +411,28 @@ remote_tick :: proc() {
 		sync.unlock(&h.mutex)
 		for body in events {
 			for f in split_fields(body, context.temp_allocator) do if len(f) > 1 {
-				disk_event(strings.concatenate({h.name, f[1:]}, context.temp_allocator), f[0] == '1')
+				p := strings.concatenate({h.name, f[1:]}, context.temp_allocator)
+				for w in mac.windows {
+					enter(w)
+					if under(p, app.root) || repo_of(p) != nil do disk_event(p, f[0] == '1')
+				}
 			}
 			delete(body, runtime.heap_allocator())
 		}
 		delete(events)
 
-		used := under(app.root, h.name)
-		for t in app.tabs do if t.buf != nil && under(t.buf.path, h.name) do used = true
+		used := make([dynamic]^Window, context.temp_allocator)
+		for w in mac.windows do if window_on(w, h) do append(&used, w)
 		if state == .Up {
-			if used do h.was_up = true
+			if len(used) > 0 do h.was_up = true
 			continue
 		}
-		if h.was_up && used && state == .Down && !h.trying {
+		if h.was_up && len(used) > 0 && state == .Down && !h.trying {
 			if h.tries == 0 && h.retry == {} {
-				notify(fmt.tprintf("Lost the connection to %s. Trying again…\nEdits are kept and saved once it is back.", host_label(h)), stay = true)
+				for w in used {
+					enter(w)
+					notify(fmt.tprintf("Lost the connection to %s. Trying again…\nEdits are kept and saved once it is back.", host_label(h)), stay = true)
+				}
 				h.retry = time.tick_now()
 			}
 			if left := time.tick_diff(time.tick_now(), h.retry); left > 0 do wake_in(left)
@@ -435,11 +456,32 @@ reconnected :: proc(j: ^Job) {
 		return
 	}
 	h.tries, h.retry = 0, {}
-	save_all() // before looking at what changed: a file whose answer was lost is as we left it
-	app.disk_files = true
-	refresh_git()
-	if under(app.root, h.name) do watch_start()
-	notify(fmt.tprintf("Connected to %s again", host_label(h)))
+	for w in mac.windows do if window_on(w, h) {
+		enter(w)
+		save_all() // before looking at what changed: a file whose answer was lost is as we left it
+		app.disk_files = true
+		refresh_git()
+		notify(fmt.tprintf("Connected to %s again", host_label(h)))
+	}
+	watch_remote(h)
+}
+
+window_on :: proc(w: ^Window, h: ^Host) -> bool { // it shows something of that computer
+	for t in w.app.tabs do if t.buf != nil && under(t.buf.path, h.name) do return true
+	return under(w.app.root, h.name)
+}
+
+// Tells it all folders to watch: a new list replaces the old one.
+watch_remote :: proc(h: ^Host) {
+	ask := make([dynamic]string, context.temp_allocator)
+	append(&ask, "watch")
+	for w in mac.windows do if under(w.app.root, h.name) {
+		enter(w)
+		_, there := remote(app.root)
+		append(&ask, there)
+		if git := git_above(); git != "" do append(&ask, git[len(h.name):])
+	}
+	call(h, ..ask[:])
 }
 
 // Looks at all open files, those of one computer with one question.

@@ -39,6 +39,7 @@ Hit :: struct {line, col, len: int, text: string, at: int} // the match starts a
 File_Hits :: struct {path: string, hits: []Hit, closed: bool}
 
 Job :: struct {
+	win:       ^Window, // that asked for it
 	kind:      Job_Kind,
 	gen:       int,
 	arena:     virtual.Arena,
@@ -75,13 +76,14 @@ jobs: struct {
 	pending: int, // main thread only
 	path_mutex: sync.Mutex,
 	login_path: string,
-	search_gen: int, // atomic, older searches stop
+	searches: int, // how many there were, in all windows
 	writing: bool,   // atomic, a Replace is changing files: not the moment to quit
 }
 
 job_make :: proc(kind: Job_Kind, repo: string) -> ^Job {
 	j := new(Job)
 	j.kind = kind
+	j.win = win
 	_ = virtual.arena_init_growing(&j.arena)
 	a := virtual.arena_allocator(&j.arena)
 	j.repo = strings.clone(repo, a)
@@ -94,7 +96,7 @@ job_make :: proc(kind: Job_Kind, repo: string) -> ^Job {
 }
 
 job_start :: proc(j: ^Job) {
-	if jobs.done.allocator.procedure == nil do jobs.done.allocator = win.ctx.allocator // not the arena of whichever job ends first
+	if jobs.done.allocator.procedure == nil do jobs.done.allocator = mac.ctx.allocator // not the arena of whichever job ends first
 	jobs.pending += 1
 	thread.run_with_poly_data(j, proc(j: ^Job) {
 		context.allocator = virtual.arena_allocator(&j.arena)
@@ -517,7 +519,7 @@ list_files :: proc(j: ^Job) {
 		for {
 			i := sync.atomic_add(&s.next, 1)
 			if i >= len(s.lists) do return
-			if s.j.kind == .Search && sync.atomic_load(&jobs.search_gen) != s.j.gen do return
+			if s.j.kind == .Search && sync.atomic_load(&s.j.win.app.search_gen) != s.j.gen do return
 			s.lists[i] = make([dynamic]string)
 			list(s.j, s.j.names[i], &s.lists[i])
 		}
@@ -558,7 +560,7 @@ search_files :: proc(j: ^Job) {
 		for {
 			i := sync.atomic_add(&s.next, 1)
 			if i >= len(s.j.files) || sync.atomic_load(&s.count) >= MAX_HITS do return
-			if sync.atomic_load(&jobs.search_gen) != s.j.gen do return
+			if sync.atomic_load(&s.j.win.app.search_gen) != s.j.gen do return
 			free_all(context.temp_allocator)
 			path := strings.concatenate({s.j.repo, "/", s.j.files[i]}, context.temp_allocator)
 			fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.NOFOLLOW}) // a link's target is searched under its own name, or is not ours
@@ -722,7 +724,9 @@ git_op :: proc(r: ^Repo, what: string, ops: ..[]string) {
 // Searches the current repository or all of them, or the same place as an earlier search.
 start_search :: proc(like: ^Job = nil) {
 	app.search_due = {}
-	gen := sync.atomic_add(&jobs.search_gen, 1) + 1
+	jobs.searches += 1
+	gen := jobs.searches
+	sync.atomic_store(&app.search_gen, gen)
 	needle := string(app.search.text[:])
 	if needle == "" || app.root == "" {
 		job_free(app.results)
@@ -985,7 +989,7 @@ job_finished :: proc(j: ^Job) {
 		app.branches = j
 		app.pal_dirty = true
 	case .Search:
-		if j.gen != sync.atomic_load(&jobs.search_gen) {
+		if j.gen != sync.atomic_load(&app.search_gen) {
 			job_free(j)
 			return
 		}
@@ -1276,35 +1280,41 @@ mark_in :: proc(r: ^Repo, path: string) -> u8 {
 
 // --- watching the folder
 
+watch_stop :: proc() {
+	if app.stream == nil do return
+	FS.EventStreamStop(app.stream)
+	FS.EventStreamInvalidate(app.stream)
+	FS.EventStreamRelease(app.stream)
+	app.stream = nil
+}
+
+git_above :: proc() -> string { // the .git folder when that is not in the one we watch
+	return !app.multi && app.git.path != "" && app.git.path != app.root ? strings.concatenate({app.git.path, "/.git"}, context.temp_allocator) : ""
+}
+
 watch_start :: proc() {
-	if app.stream != nil {
-		FS.EventStreamStop(app.stream)
-		FS.EventStreamInvalidate(app.stream)
-		FS.EventStreamRelease(app.stream)
-		app.stream = nil
-	}
-	if h, there := remote(app.root); h != nil {
-		git := !app.multi && app.git.path != "" && app.git.path != app.root ? strings.concatenate({app.git.path[len(h.name):], "/.git"}, context.temp_allocator) : ""
-		if git == "" do call(h, "watch", there)
-		else do call(h, "watch", there, git)
+	watch_stop()
+	if h, _ := remote(app.root); h != nil {
+		watch_remote(h)
 		return
 	}
-	if app.root == "" || win.headless do return
+	if app.root == "" || mac.headless do return
 	paths := [2]CF.StringRef{cfstr(app.root), nil}
 	n: CF.Index = 1
-	if !app.multi && app.git.path != "" && app.git.path != app.root { // the .git folder lives above
-		git_dir := strings.concatenate({app.git.path, "/.git"}, context.temp_allocator)
-		paths[1] = cfstr(git_dir)
+	if git := git_above(); git != "" {
+		paths[1] = cfstr(git)
 		n = 2
 	}
 	list := CF.ArrayCreate(nil, (^rawptr)(&paths[0]), n, &CF.kTypeArrayCallBacks)
+	of := FS.EventStreamContext{info = win}
 	app.stream = FS.EventStreamCreate(nil, proc "c" (stream: FS.ConstFSEventStreamRef, info: rawptr, count: uint, paths: rawptr, flags: ^FS.EventStreamEventFlags, ids: ^FS.EventStreamEventId) {
-		context = win.ctx
+		context = mac.ctx
+		enter((^Window)(info))
 		list := ([^]cstring)(paths)
 		flags := ([^]FS.EventStreamEventFlags)(flags)
 		for i in 0 ..< count do disk_event(string(list[i]), flags[i] & {.MustScanSubDirs, .UserDropped, .KernelDropped} != {})
 		wake_main()
-	}, nil, list, ~FS.EventStreamEventId(0), 0.25, {.NoDefer})
+	}, &of, list, ~FS.EventStreamEventId(0), 0.25, {.NoDefer})
 	FS.EventStreamScheduleWithRunLoop(app.stream, CF.RunLoopGetMain(), CF.StringRef(CF.kRunLoopCommonModes))
 	FS.EventStreamStart(app.stream)
 }
@@ -1327,10 +1337,10 @@ disk_event :: proc(p: string, lost: bool) { // lost: anything below may have cha
 	if lost do for o in app.repos do if r == nil || o == r do o.stale, o.stale_log = true, true
 }
 
-// --- session: one small text file per folder, plus the name of the last folder
+// --- session: one small text file per folder, plus the names of the open ones
 
 session_path :: proc(name: string) -> string {
-	dir := app.state_dir
+	dir := mac.state_dir
 	os.make_directory_all(dir)
 	return strings.concatenate({dir, "/", name}, context.temp_allocator)
 }
@@ -1348,8 +1358,12 @@ session_save :: proc() {
 	for path in app.expanded do fmt.sbprintf(&sb, "open %s\n", path)
 	if app.multi do for r in app.repos do if r.folded do fmt.sbprintf(&sb, "fold %s\n", r.path)
 	if app.multi do for r in repos_by_use() do if r.used > 0 do fmt.sbprintf(&sb, "repo %s\n", r.path)
+	if win.window != nil && .FullScreen not_in win.window->styleMask() {
+		delete(app.frame)
+		app.frame = strings.clone(win.window->stringWithSavedFrame()->odinString())
+	}
+	if app.frame != "" do fmt.sbprintf(&sb, "frame %s\n", app.frame)
 	_ = os.write_entire_file(folder_session(), sb.buf[:])
-	_ = os.write_entire_file(session_path("last"), transmute([]u8)app.root)
 }
 
 session_load :: proc() {
@@ -1371,6 +1385,9 @@ session_load :: proc() {
 			f, _ := strconv.parse_f32(value)
 			(line[:at] == "git_split" ? &app.git_split : &app.diff_split)^ = f > 0 && f < 1 ? f : 0
 		case "diff_as": app.diff_as = type_of(app.diff_as)(clamp(parse_uint(value), 0, 2))
+		case "frame":
+			delete(app.frame)
+			app.frame = strings.clone(value)
 		case "hidden": app.side_hidden = value == "true"
 		case "view": app.view = View(clamp(parse_uint(value), 0, len(View) - 1))
 		case "repo": // most recently used first

@@ -71,19 +71,11 @@ Emoji :: struct {slot: Glyph_Slot, advance: f32}
 Rune_Glyph :: struct {font: Font_Id, glyph: CG.Glyph, advance: f32, color: bool}
 Icon_Key :: struct {name: string, size: f32}
 
-gfx: struct {
-	layer:         ^CA.Layer,
-	surfaces:      [3]rawptr, // the back one is drawn, then handed to the window server. The third is only there while something scrolls
-	surface_size:  [2]int,
-	back, front:   int,       // front is the last one handed over
+// The fonts for one scale and what is drawn of them. Windows with the same scale share it.
+Glyphs :: struct {
+	users:         int,
+	scale:         f32, // pixels per unit: with the zoom. Everything is laid out in units
 	atlas:         [ATLAS_SIZE*ATLAS_SIZE]u8,
-	quads:         [MAX_QUADS]Quad,
-	quad_count:    int,
-	clip:          Rect,
-	backing:       f32,    // pixels per point of the screen
-	scale:         f32,    // pixels per unit: with the zoom. Everything is laid out in units
-	size:          [2]f32, // units
-	px:            [2]int,
 	fonts:         [dynamic]CT.FontRef, // indexed by Font_Id, fallbacks appended
 	base:          [10]Font,
 	cell:          f32, // code cell width in units
@@ -95,6 +87,28 @@ gfx: struct {
 	emoji:         map[Emoji_Key]Emoji,
 	pack_x, pack_y, pack_h: int,
 	atlas_full:    bool,
+}
+
+no_glyphs: Glyphs // before the first gfx_fit
+
+// What a window draws into.
+Screen :: struct {
+	using set:     ^Glyphs,
+	layer:         ^CA.Layer,
+	surfaces:      [3]rawptr, // the back one is drawn, then handed to the window server. The third is only there while something scrolls
+	surface_size:  [2]int,
+	back, front:   int,       // front is the last one handed over
+	backing:       f32,    // pixels per point of the screen
+	size:          [2]f32, // units
+	px:            [2]int,
+}
+
+gfx: struct {
+	using screen:  ^Screen, // of the window in hand
+	quads:         [MAX_QUADS]Quad, // the frame that is being built
+	quad_count:    int,
+	clip:          Rect,
+	sets:          [dynamic]^Glyphs,
 	scratch:       CG.ContextRef,
 	scratch_px:    [^]u8,
 	scratch_rgba:  CG.ContextRef,
@@ -108,11 +122,7 @@ cfstr :: proc(s: string) -> CF.StringRef {
 	return CF.StringCreateWithBytes(nil, raw_data(s), CF.Index(len(s)), CF.StringEncoding(0x08000100), false)
 }
 
-gfx_init :: proc(layer: ^CA.Layer) {
-	gfx.layer = layer
-	layer->setOpaque(true)
-	intrinsics.objc_send(nil, layer, "setContentsGravity:", NS.AT("topLeft"))
-
+gfx_init :: proc() {
 	gray := CG.ColorSpaceCreateDeviceGray()
 	gfx.scratch = CG.BitmapContextCreate(nil, SCRATCH_W, SCRATCH_H, 8, SCRATCH_W, gray, {})
 	gfx.scratch_px = ([^]u8)(CG.BitmapContextGetData(gfx.scratch))
@@ -124,10 +134,44 @@ gfx_init :: proc(layer: ^CA.Layer) {
 // Lays out a window of w x h points. The zoom applies as far as the interface still fits.
 gfx_fit :: proc(w, h, backing: f32) {
 	scale := backing*clamp(min(app.zoom, w/420, h/280), 0.6, 3)
-	if scale != gfx.scale do gfx_set_fonts(scale)
+	if scale != gfx.scale {
+		found: ^Glyphs
+		for s in gfx.sets do if s.scale == scale do found = s
+		if found == nil && gfx.set.users == 1 do gfx_set_fonts(scale) // nobody else needs the old size
+		else {
+			gfx_leave_glyphs()
+			if found == nil {
+				found = new(Glyphs)
+				append(&gfx.sets, found)
+			}
+			found.users += 1
+			gfx.set = found
+			if found.scale != scale do gfx_set_fonts(scale)
+		}
+	}
 	gfx.backing = backing
 	gfx.px = {int(math.round(w*backing)), int(math.round(h*backing))}
 	gfx.size = {f32(gfx.px.x), f32(gfx.px.y)}/scale
+}
+
+gfx_leave_glyphs :: proc() {
+	s := gfx.set
+	gfx.set = &no_glyphs
+	if s == &no_glyphs do return
+	s.users -= 1
+	if s.users > 0 do return
+	for f in s.fonts do CF.Release(CF.TypeRef(f))
+	delete(s.fonts)
+	delete(s.glyphs)
+	delete(s.runes)
+	delete(s.ligatures)
+	delete(s.icons)
+	delete(s.emoji)
+	for o, i in gfx.sets do if o == s {
+		unordered_remove(&gfx.sets, i)
+		break
+	}
+	free(s)
 }
 
 gfx_set_fonts :: proc(scale: f32) {
@@ -461,7 +505,7 @@ draw_char :: proc(font: Font_Id, s: string, x, base: f32, color: Color, room: f3
 // Draws one line vertically centered in [y, y+h]. What does not fit before max_x becomes an ellipsis, at the
 // end or, for the names of files, in front of the last characters. Returns the end x.
 text :: proc(font: Font_Id, s: string, x, y, h: f32, color: Color, max_x: f32 = max(f32), middle := false) -> f32 {
-	when ODIN_DEBUG do if win.headless do append(&test_texts, s)
+	when ODIN_DEBUG do if mac.headless do append(&test_texts, s)
 	base := baseline(font, y, h)
 	pen := x * gfx.scale
 	limit := max_x == max(f32) ? max_x : max_x*gfx.scale
@@ -634,6 +678,7 @@ blend :: #force_inline proc "contextless" (dst, color, a: u32) -> u32 {
 }
 
 gfx_draw :: proc(px: [^]u32, stride, width, height: int) {
+	atlas := &gfx.atlas
 	for q in gfx.quads[:gfx.quad_count] {
 		x0, y0 := max(int(q.rect.x), 0), max(int(q.rect.y), 0)
 		x1, y1 := min(int(q.rect.x + q.rect.z), width), min(int(q.rect.y + q.rect.w), height)
@@ -646,7 +691,7 @@ gfx_draw :: proc(px: [^]u32, stride, width, height: int) {
 		if q.uv.z != 0 && q.radius == 0 { // glyph
 			for y in y0 ..< y1 {
 				dst := px[y*stride + x0:][:n]
-				src := gfx.atlas[(int(q.uv.y) + y - y0)*ATLAS_SIZE + int(q.uv.x):][:n]
+				src := atlas[(int(q.uv.y) + y - y0)*ATLAS_SIZE + int(q.uv.x):][:n]
 				for i := 0; i < n; {
 					if i + 8 <= n && intrinsics.unaligned_load((^u64)(&src[i])) == 0 { // most of a glyph's box is empty
 						i += 8
@@ -665,7 +710,7 @@ gfx_draw :: proc(px: [^]u32, stride, width, height: int) {
 		if q.uv.z != 0 && q.radius > 0 { // a glyph in color, its pixels are multiplied with their alpha
 			for y in y0 ..< y1 {
 				dst := px[y*stride + x0:][:n]
-				src := ([^]u32)(&gfx.atlas[(int(q.uv.y) + y - y0)*ATLAS_SIZE + int(q.uv.x)])
+				src := ([^]u32)(&atlas[(int(q.uv.y) + y - y0)*ATLAS_SIZE + int(q.uv.x)])
 				for &p, i in dst {
 					s := intrinsics.unaligned_load(&src[i])
 					if s >> 24 != 0 do p = s + blend(p, 0, s >> 24)

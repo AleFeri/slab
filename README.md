@@ -4,7 +4,8 @@ A small, fast code editor for macOS: tabs, file tree, project search, git with s
 Written in Odin on plain AppKit and CoreText. No extensions, language servers or linting.
 
 Measured on an M4 with `./bench.sh`, full-screen window: first frame about 100 ms after launch, about 65 MB of
-memory (44 MB of that is the window's two pixel buffers; while something scrolls there is a third). The first launch after a build is slower.
+memory (44 MB of that is the window's two pixel buffers; while something scrolls there is a third). Each further project
+open at that size adds about 45 MB. The first launch after a build is slower.
 
 ## Download
 
@@ -21,7 +22,7 @@ Needs macOS 14 or later (only tried on Apple silicon), [Odin](https://odin-lang.
 
     ./build.sh                                      # build/slab.app
     ./install.sh                                    # build, copy to /Applications, add the slab command
-    slab FOLDER                                     # or a file, or nothing for the last folder
+    slab FOLDER                                     # or a file, or nothing for what was open last
     slab user@host:FOLDER                           # on another computer, over ssh
     test/run.sh                                     # scripted tests on throwaway repositories
     test/run.sh remote                              # the same ones through the code for other computers
@@ -34,12 +35,14 @@ Needs macOS 14 or later (only tried on Apple silicon), [Odin](https://odin-lang.
 |---|---|
 | ⌘P, ⌃G | go to file, go to line |
 | ⌘R | switch repository, when the folder holds several |
+| ⌃R, ⌘\`, ⇧⌘\` | switch project, next and previous window |
 | ⌘O, ⌘N | open folder or file, new file (`a/b/c.ts` makes the folders) |
 | ⇧⌘O | open a repository on another computer |
 | ⌘F, ⌘G, ⇧⌘G | find in the file or the diff, next, previous; without find, the next and previous change of a diff |
 | ⇧⌘F, ⇧⌘E, ⌃⇧G | search in files, files, source control |
 | ⇧⌘H, ⌘↩ | replace in files, replace all in files (in the replace box; asks first) |
 | ⌘W, ⇧⌘T, ⌘1–9 | close tab, reopen, switch |
+| ⇧⌘W | close the project with its window |
 | ⌘B, ⌘+, ⌘−, ⌘0 | sidebar, zoom in, out, actual size (the whole window) |
 | ⌘↩ | commit (in the message box; commits everything if nothing is staged) |
 | ⇥, ⇧⇥, esc | from a list, a field or a button to the next one; back to the text (there, esc and then ⇥ leaves it) |
@@ -56,6 +59,13 @@ The button at its top, or Diff Side by Side in the View menu, changes that.
 Its top says how many changes there are and which one this is; marks on the scrollbar show where they are, and a click on one goes there.
 In a diff the arrows scroll. The text of either side can be selected and copied, with the mouse or with ⇧ and the arrows;
 ⌘← and ⌘→ go to a side. ↩ opens the file.
+
+### Several projects
+
+Each folder you open gets its own window, with its own tabs, sidebar, search and git. A folder that is already open comes to
+the front instead. ⌃R lists the open projects, then those that were open before; the Window menu has the open ones too.
+A file opened from Finder or the terminal goes to the window of the project it is in. Quitting keeps the list: the next
+launch brings all windows back where they were, unless you closed them.
 
 ### Several repositories
 
@@ -101,6 +111,7 @@ Replace All changes files that are not open directly on disk, in the background;
 - `ui.odin` builds the whole frame from scratch each time something changes; nothing runs while idle.
   While something scrolls, the display's refresh sets the pace (`scroll_tick` in `main.odin`).
 - `items.odin` what is on screen, for Tab, the lists and tooltips.
+- `windows.odin` one block of state for each window; `app`, `input` and `win` point into the one in hand.
 - `app.odin` state and commands. `buffer.odin` text and undo. `highlight.odin` a hand-written highlighter.
 - `project.odin` background jobs: git, search, file list, file watching. `diff.odin` line and word diffs.
 - `remote.odin` files and git on another computer: one ssh for each, which runs `remote.py` there.
