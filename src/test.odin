@@ -175,6 +175,9 @@ test_run :: proc(script: string) {
 			}
 			frame_build()
 		case "case": app.match_case = rest == "on"
+		case "tick": // one turn of the loop, while the jobs still run
+			app_tick()
+			frame_build()
 		case "theme": theme_set(!strings.has_prefix(rest, "light"), strings.has_suffix(rest, "contrast"))
 		case "view": show_view(rest == "git" ? .Git : rest == "search" ? .Search : .Files)
 		case "message":

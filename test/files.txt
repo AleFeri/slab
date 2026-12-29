@@ -59,3 +59,19 @@ trash README.md
 wait
 expect-tab j.ts
 sh test ! -e README.md
+
+# files change on disk while the palette lists them: the rows stay until the new list is there
+sh mkdir many && cd many && for i in $(seq 1 4000); do echo a_file_with_quite_a_long_name_to_fill_the_list_$i.ts; done | xargs touch
+key cmd+p
+wait
+type list_3999
+tick
+expect-list many/a_file_with_quite_a_long_name_to_fill_the_list_3999.ts
+sh touch list_3999
+tick
+expect-list many/a_file_with_quite_a_long_name_to_fill_the_list_3999.ts
+wait
+expect-list list_3999 many/a_file_with_quite_a_long_name_to_fill_the_list_3999.ts
+key esc
+sh rm -r many list_3999
+wait

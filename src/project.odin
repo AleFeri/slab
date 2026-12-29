@@ -1174,6 +1174,9 @@ set_repo :: proc(r: ^Repo) {
 	job_free(app.files)
 	job_free(app.branches)
 	app.files, app.branches = nil, nil
+	app.pal_dirty = true
+	if app.pal_mode == .Files do load_files()
+	if app.pal_mode == .Branches do job_start(job_make(.Branches, r.path))
 	win.redraw = true
 	wake_main() // the next turn starts the jobs it needs
 }

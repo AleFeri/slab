@@ -381,10 +381,14 @@ app_tick :: proc() {
 		buffers_reload()
 		repos_scan()
 		tree_build()
-		job_free(app.files)
-		job_free(app.all_files)
-		app.files, app.all_files = nil, nil
-		if app.pal_mode == .Files do load_files()
+		if app.pal_mode == .Files { // its rows point into the lists, so these stay until the new ones are there
+			load_files()
+			if app.all_files != nil && !app.all_loading do load_files(all = true)
+		} else {
+			job_free(app.files)
+			job_free(app.all_files)
+			app.files, app.all_files = nil, nil
+		}
 		win.redraw = true
 	}
 	follow_tab()
