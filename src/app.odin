@@ -120,6 +120,7 @@ app: struct {
 	notice_bad:   bool, // something failed
 	notice_shown: int, // bytes. The rest is what git said, for Copy
 	notice_copied: bool,
+	update:       Update, // see update.odin
 }
 
 test_clipboard: string
@@ -360,6 +361,7 @@ save_all :: proc() {
 }
 
 on_activate :: proc() {
+	update_due()
 	app.disk_files = true
 	refresh_git(app.git) // the others are watched, checking them all each time would cost too much
 }
@@ -375,6 +377,11 @@ app_tick :: proc() {
 	sync.unlock(&jobs.mutex)
 	for j in done do job_finished(j)
 	remote_tick()
+	if app.update.ask {
+		app.update.ask = false
+		update_ask()
+	}
+	if app.update.ready && app.op_running == "" do update_install()
 
 	if app.disk_files {
 		app.disk_files = false
@@ -1042,7 +1049,7 @@ current_change :: proc() -> (r: ^Repo, c: Change) {
 }
 
 // The commands of the menu bar that have no key everywhere. Without run it only says whether there is something to do.
-Command :: enum {New_Folder, Rename, Trash, Reveal, Replace, Replace_All, Replace_In_Files, Match_Case, Commit, Abort, Sync, Branches, Stage, Unstage, Discard, Stage_All, Unstage_All, Discard_All, Refresh, Collapse_All, Side_By_Side, Close_Others, Close_All}
+Command :: enum {New_Folder, Rename, Trash, Reveal, Replace, Replace_All, Replace_In_Files, Match_Case, Commit, Abort, Sync, Branches, Stage, Unstage, Discard, Stage_All, Unstage_All, Discard_All, Refresh, Collapse_All, Side_By_Side, Close_Others, Close_All, Check_Updates, Auto_Updates}
 
 command :: proc(c: Command, run := true) -> (ok: bool) {
 	if run && app.pal_mode != .None do close_palette()
@@ -1115,6 +1122,10 @@ command :: proc(c: Command, run := true) -> (ok: bool) {
 		if ok = len(app.tabs) > 1; ok && run do for i := len(app.tabs) - 1; i >= 0; i -= 1 do if i != app.active do close_tab(i)
 	case .Close_All:
 		if ok = len(app.tabs) > 0; ok && run do for i := len(app.tabs) - 1; i >= 0; i -= 1 do close_tab(i)
+	case .Check_Updates:
+		if ok = update_app() != "" && !app.update.busy; ok && run do update_check(asked = true)
+	case .Auto_Updates:
+		if ok = update_app() != ""; ok && run do updates_switch()
 	case .Stage_All, .Discard_All, .Unstage_All:
 		if st != nil do for f in st.changes {
 			if c == .Unstage_All ? f.x != ' ' && f.x != '?' && !is_conflict(f) : f.y != ' ' do ok = true

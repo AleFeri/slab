@@ -19,7 +19,7 @@ import "core:time"
 import CF "core:sys/darwin/CoreFoundation"
 import FS "core:sys/darwin/FSEvents"
 
-Job_Kind :: enum {Replace, Status, Log, Op, Diff, Commit_Files, Files, Search, Blame, Base, Branches, Connect, Remotes}
+Job_Kind :: enum {Replace, Status, Log, Op, Diff, Commit_Files, Files, Search, Blame, Base, Branches, Connect, Remotes, Update}
 
 Change :: struct {
 	path, old: string, // relative to the repository
@@ -320,6 +320,7 @@ job_run :: proc(j: ^Job) {
 			break
 		}
 		append(&j.files, ..out)
+	case .Update: update_job(j)
 	}
 }
 
@@ -1026,6 +1027,9 @@ job_finished :: proc(j: ^Job) {
 		else do opened_remote(j)
 		job_free(j)
 	case .Remotes: remotes_loaded(j)
+	case .Update:
+		update_finished(j)
+		job_free(j)
 	}
 }
 
