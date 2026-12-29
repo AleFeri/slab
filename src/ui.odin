@@ -679,6 +679,23 @@ line_number :: proc(n: int, right, y: f32, color: Color) {
 	code_text(s, right - f32(len(s))*gfx.cell, 0, y, color)
 }
 
+// The number of a line of a file, in the color of what happened to the line since the last commit.
+gutter_line :: proc(b: ^Buffer, l: int, x, text_x, y: f32, color: Color) {
+	m := l < len(b.marks) ? b.marks[l] : {}
+	color := color
+	w := text_x - 10 - x
+	if m & {.Added, .Changed} != {} {
+		color = .Added in m ? theme.added : theme.modified
+		tint := color
+		tint.a = MARK_TINT
+		fill({x, y, w, gfx.line_h}, tint)
+	}
+	line_number(l + 1, text_x - 18, y, color)
+	if .Removed_Above in m do fill({x, y - 1, w, 2}, theme.deleted)
+	if .Removed_Below in m do fill({x, y + gfx.line_h - 1, w, 2}, theme.deleted)
+}
+MARK_TINT :: 36
+
 wrap :: proc(font: Font_Id, s: string, w: f32) -> []string {
 	lines := make([dynamic]string, context.temp_allocator)
 	from, space := 0, -1
@@ -842,7 +859,8 @@ editor_ui :: proc(b: ^Buffer, r: Rect) {
 		marker := conflict && is_marker(s)
 		if marker do fill({r.x, y, r.w, lh}, theme.button)
 		else if l == cur_line && focus && lo == hi do fill({r.x, y, r.w, lh}, theme.line)
-		line_number(l + 1, tx - 18, y, l == cur_line ? theme.text : marker ? theme.dim : theme.faint)
+		if marker do line_number(l + 1, tx - 18, y, l == cur_line ? theme.text : theme.dim)
+		else do gutter_line(b, l, r.x, tx, y, l == cur_line ? theme.text : theme.faint)
 		saved := push_clip(text_clip)
 
 		// indentation guides continue through blank lines
@@ -899,7 +917,7 @@ editor_ui :: proc(b: ^Buffer, r: Rect) {
 		for l, i in stick[:sticks] {
 			y := r.y + f32(i)*lh
 			if hot({r.x, y, r.w - 10, lh}) do fill({r.x, y, r.w, lh}, theme.hover)
-			line_number(l + 1, tx - 18, y, theme.faint)
+			gutter_line(b, l, r.x, tx, y, theme.faint)
 			d := 0
 			for n in b.nest[:l] do d += int(n)
 			saved := push_clip(text_clip)
@@ -907,6 +925,17 @@ editor_ui :: proc(b: ^Buffer, r: Rect) {
 			gfx.clip = saved
 		}
 		fill({r.x, r.y + sticky_h, r.w, 1}, theme.border)
+	}
+	if len(b.marks) > 0 && content > r.h { // where the changes are in the whole file, each at the thumb when it is in view
+		scale := (r.h - max(r.h*r.h/(content + pad), 28))/(content + pad - r.h)*lh
+		mark :: proc(r: Rect, y, h: f32, color: Color) {fill({r.x + r.w - 5, r.y + math.round(y), 4, max(math.round(h), 3)}, color)}
+		for l := 0; l < len(b.marks); {
+			from, m := l, b.marks[l]
+			for l += 1; l < len(b.marks) && b.marks[l] == m && m <= {.Added, .Changed}; do l += 1
+			if m & {.Added, .Changed} != {} do mark(r, f32(from)*scale, f32(l - from)*scale, .Added in m ? theme.added : theme.modified)
+			if .Removed_Above in m do mark(r, f32(from)*scale, 0, theme.deleted)
+			if .Removed_Below in m do mark(r, f32(l)*scale, 0, theme.deleted)
+		}
 	}
 	b.scroll.y += pad
 	if b.scroll.y > pad || f32(len(b.lines))*lh + pad > r.h do scrollbar(r, &b.scroll.y, content + pad)

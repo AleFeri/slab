@@ -204,6 +204,44 @@ diff_set :: proc(d: ^Diff, left, right: []u8) {
 	d.rows = d.lists[0][:]
 }
 
+// Marks the lines of a buffer that are not as in the last commit. The newlines are not compared, they are
+// between the lines: one more or less at the end of the file is a line more or less, as in the editor.
+marks_update :: proc(b: ^Buffer) {
+	since := time.tick_now()
+	base_line :: proc(b: ^Buffer, i: int) -> string {
+		return string(b.base[b.base_lines[i]:i + 1 < len(b.base_lines) ? b.base_lines[i + 1] - 1 : len(b.base)])
+	}
+	for &m in b.marks do m = {}
+	lo, end_a, end_b := 0, len(b.base_lines), len(b.lines) // most of the time nearly everything is the same
+	for lo < end_a && lo < end_b && base_line(b, lo) == line_string(b, lo) do lo += 1
+	for end_a > lo && end_b > lo && base_line(b, end_a - 1) == line_string(b, end_b - 1) {
+		end_a -= 1
+		end_b -= 1
+	}
+	old := make([]string, end_a - lo, context.temp_allocator)
+	new_ := make([]string, end_b - lo, context.temp_allocator)
+	for &s, i in old do s = base_line(b, lo + i)
+	for &s, i in new_ do s = line_string(b, lo + i)
+	keep_a := make([]bool, len(old), context.temp_allocator)
+	keep_b := make([]bool, len(new_), context.temp_allocator)
+	match_lines(old, new_, keep_a, keep_b)
+	for i, j := 0, 0; i < len(old) || j < len(new_); {
+		if i < len(old) && j < len(new_) && keep_a[i] && keep_b[j] {
+			i += 1
+			j += 1
+			continue
+		}
+		from_a, from_b := i, j
+		for i < len(old) && !keep_a[i] do i += 1
+		for j < len(new_) && !keep_b[j] do j += 1
+		if j > from_b do for &m in b.marks[lo + from_b:lo + j] do m = i > from_a ? {.Changed} : {.Added}
+		else if lo + j < len(b.marks) do b.marks[lo + j] = {.Removed_Above}
+		else do b.marks[lo + j - 1] += {.Removed_Below}
+	}
+	b.marks_old = false
+	b.marks_cost = time.tick_since(since)
+}
+
 // Myers' greedy diff. Marks the lines of a and b that are common, in order.
 match_lines :: proc(a, b: []string, keep_a, keep_b: []bool) {
 	lo := 0

@@ -51,10 +51,12 @@ for name, strong in (("DARK", 0), ("LIGHT", 0), ("DARK", 1), ("LIGHT", 1)):
         ("outline of a match", [one["modified"]], many["diff"] + many["diff_strong"], 3),
         ("bracket", many["brackets"], code, 4.5),
     ]
+    tint = int(re.search(r"MARK_TINT :: (\d+)", src)[1])/255
+    checks += [("line number of a change", [one[k]], [tuple(b + (c - b)*tint for b, c in zip(one[on], one[k])) for on in ("editor", "line")], 4.5) for k in ("added", "modified")]
     for what, fg, bg, least in checks:
         if strong: least = {4.5: 7, 3: 4.5}[least]
         worst = min((ratio(f, b), f, b) for f in fg for b in bg)
         if worst[0] < least:
             bad += 1
-            print("%s %s: %.2f, needs %.1f (#%02x%02x%02x on #%02x%02x%02x)" % (name, what, worst[0], least, *worst[1], *worst[2]))
+            print("%s %s: %.2f, needs %.1f (#%02x%02x%02x on #%02x%02x%02x)" % (name, what, worst[0], least, *worst[1], *map(int, worst[2])))
 sys.exit(bad > 0)

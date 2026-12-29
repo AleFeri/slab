@@ -48,6 +48,9 @@ Needs macOS 14 or later (only tried on Apple silicon), [Odin](https://odin-lang.
 
 Every command but ⌘1–9 is also in the menu bar.
 
+In a file, the line numbers show what is not in the last commit yet: green for added lines, amber for changed ones, and a red line
+where lines were removed. The same colors along the scrollbar are for the whole file. A file that was never committed has none.
+
 A diff shows both sides next to each other, or the removed lines above the added ones where the window is too narrow for that.
 The button at its top, or Diff Side by Side in the View menu, changes that.
 Its top says how many changes there are and which one this is; marks on the scrollbar show where they are, and a click on one goes there.
@@ -105,7 +108,7 @@ Replace All changes files that are not open directly on disk, in the background;
 
 Session files live in the folder `SLAB_STATE` names, or Application Support.
 
-Not there: built-in terminal, multiple cursors, git marks in the gutter, scripts written from right to left or with joined
+Not there: built-in terminal, multiple cursors, scripts written from right to left or with joined
 letters (they are shown letter by letter).
 
 ## License

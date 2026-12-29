@@ -25,6 +25,13 @@ Buffer :: struct {
 	lines:      [dynamic]int, // start offset of each line, always at least one
 	states:     [dynamic]u8,  // lexer state at each line start
 	nest:       [dynamic]i8,  // brackets opened minus closed on each line
+	base:       []u8,         // the text in the last commit, base_lines is empty when it is not in there
+	base_lines: [dynamic]int,
+	base_id:    string,       // what git calls that text
+	base_asked: bool,         // since the last git status
+	marks:      [dynamic]Marks, // what changed since then on each line, empty without a base
+	marks_old:  bool,         // the text or the base changed after them
+	marks_cost: time.Duration, // of finding them, the last time
 	lang:       Lang,
 	cursor:     int,
 	anchor:     int, // selection is between anchor and cursor
@@ -46,6 +53,8 @@ Buffer :: struct {
 	single:     bool, // UI field: one line
 }
 
+Marks :: bit_set[enum u8 {Added, Changed, Removed_Above, Removed_Below}; u8] // below is only for the last line
+
 buffer_init :: proc(b: ^Buffer) {
 	append(&b.lines, 0)
 	append(&b.states, 0)
@@ -64,6 +73,10 @@ buffer_free :: proc(b: ^Buffer) {
 	delete(b.lines)
 	delete(b.states)
 	delete(b.nest)
+	delete(b.base)
+	delete(b.base_lines)
+	delete(b.base_id)
+	delete(b.marks)
 	delete(b.path)
 	free(b)
 }
@@ -303,6 +316,11 @@ raw_replace :: proc(b: ^Buffer, lo, hi: int, s: string) {
 	blank := make([]u8, len(starts), context.temp_allocator)
 	inject_at(&b.states, first + 1, ..blank)
 	inject_at(&b.nest, first + 1, ..transmute([]i8)blank)
+	if len(b.marks) > 0 {
+		remove_range(&b.marks, first + 1, first + 1 + removed)
+		inject_at(&b.marks, first + 1, ..transmute([]Marks)blank)
+		b.marks_old = true
+	}
 
 	// Re-lex until the states agree with what was there before.
 	for l := first; l + 1 < len(b.lines); l += 1 {

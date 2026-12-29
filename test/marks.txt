@@ -1,0 +1,100 @@
+# what the line numbers say about the last commit: + added, ~ changed, - lines removed above, _ below
+open src/app.ts
+wait
+expect-marks ~9 ~13
+
+# they follow the typing before anything is saved, and undo
+key cmd+up
+type // top\n
+wait
+expect-marks +1 ~10 ~14
+key cmd+z
+key cmd+z
+wait
+expect-marks ~9 ~13
+
+# staging changes nothing, a commit takes them away
+stage src/app.ts
+wait
+expect-marks ~9 ~13
+message Raise the limit
+commit
+wait
+expect-marks 
+open docs/long.txt
+wait
+expect-marks 
+
+# lines removed at the start, in the middle and at the end, by another program
+sh sed -i.bak -e 1d -e 200,202d -e 400d docs/long.txt; rm docs/long.txt.bak
+wait
+expect-marks -1 -199 -396
+sh git checkout -q docs/long.txt; printf 'end\n' >> docs/long.txt
+wait
+expect-marks +401
+# also when only the last newline goes
+sh git checkout -q docs/long.txt; printf 'one\ntwo' > README.md; git add README.md; git commit -qm Two; printf 'one\ntwo\n' > README.md
+open README.md
+wait
+expect-marks +3
+sh git commit -qam Newline; printf 'one\ntwo' > README.md
+wait
+expect-marks _2
+
+# another branch has another last commit
+sh git checkout -q README.md; git switch -qc other; printf 'one\n2\ntwo\n' > README.md; git commit -qam Between; git switch -q main; git symbolic-ref HEAD refs/heads/other
+wait
+expect-marks -2
+sh git symbolic-ref HEAD refs/heads/main
+wait
+expect-marks 
+
+# a new file has none, staged or not, until it is committed
+open src/new.ts
+wait
+expect-marks 
+key cmd+up
+type a\n
+wait
+expect-marks 
+sleep 1100
+wait
+stage src/new.ts
+wait
+expect-marks 
+sh git add -A; git commit -qm New
+wait
+type b\n
+wait
+expect-marks +2
+
+# a renamed file is compared with what it was
+sh git checkout -q .; git mv src/User.php src/Person.php; sed -i.bak 's/Hello/Hi/' src/Person.php; rm src/Person.php.bak
+open src/Person.php
+wait
+expect-marks ~11
+sh git add -A
+wait
+expect-marks ~11
+
+# line ends that git changes on the way are no changes
+sh git commit -qm Person; git config core.autocrlf true; printf 'a\r\nb\r\n' > crlf.txt; git add crlf.txt; git commit -qm Crlf
+open crlf.txt
+wait
+expect-marks 
+sh printf 'a\r\nB\r\n' > crlf.txt
+wait
+expect-marks ~2
+sh git config --unset core.autocrlf; git commit -qam B
+
+# a link shows the file it goes to, git only knows where that is
+sh ln -s README.md link.md; git add link.md; git commit -qm Link
+open link.md
+wait
+expect-marks 
+
+# binary in the last commit, text now
+sh printf 'a\0b' > data; git add data; git commit -qm Data; echo text > data
+open data
+wait
+expect-marks 

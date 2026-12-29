@@ -103,6 +103,7 @@ app: struct {
 	search_due:   time.Tick,
 	blame_due:    time.Tick,
 	blame_key:    [2]int, // buffer address and line the blame is for
+	base_running: bool, // the last commit is asked for the text of a file
 	stream:       FS.EventStreamRef,
 	disk_files:   bool,
 
@@ -435,6 +436,26 @@ app_tick :: proc() {
 		app.blame_key, app.blame_due = {}, {}
 		job_free(app.blame)
 		app.blame = nil
+	}
+
+	// which lines of the open file changed since the last commit
+	if b := active_buffer(); b != nil && !b.binary {
+		if r := repo_of(b.path); r != nil && r.status != nil && !b.base_asked && !app.base_running {
+			b.base_asked, app.base_running = true, true
+			j := job_make(.Base, r.path)
+			a := virtual.arena_allocator(&j.arena)
+			rel := b.path[len(r.path) + 1:]
+			for c in r.status.changes do if c.path == rel && c.old != "" do rel = c.old
+			j.text, j.what, j.args[0] = strings.clone(b.path, a), strings.clone(b.base_id, a), strings.clone(rel, a)
+			job_start(j)
+		}
+		if b.marks_old { // at once, or after a pause in the typing if that takes long
+			if wait := 200*time.Millisecond - time.tick_diff(b.last_edit, now); wait > 0 && b.marks_cost > 4*time.Millisecond do wake_in(wait)
+			else {
+				marks_update(b)
+				win.redraw = true
+			}
+		}
 	}
 
 	if app.git.status != nil && app.git.status.upstream != "" && !win.headless {

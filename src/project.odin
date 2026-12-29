@@ -19,7 +19,7 @@ import "core:time"
 import CF "core:sys/darwin/CoreFoundation"
 import FS "core:sys/darwin/FSEvents"
 
-Job_Kind :: enum {Replace, Status, Log, Op, Diff, Commit_Files, Files, Search, Blame, Branches, Connect, Remotes}
+Job_Kind :: enum {Replace, Status, Log, Op, Diff, Commit_Files, Files, Search, Blame, Base, Branches, Connect, Remotes}
 
 Change :: struct {
 	path, old: string, // relative to the repository
@@ -64,6 +64,7 @@ Job :: struct {
 	hits:      []File_Hits,
 	hit_count: int,
 	sides:     [2][]u8,
+	binary:    bool, // for Base: there is no text to compare with
 	args:      [2]string, // for Diff; for Replace what is searched and what replaces it
 	changed, failed: int, // files, for Replace. text is one that failed and message says why, n counts matches
 }
@@ -288,6 +289,15 @@ job_run :: proc(j: ^Job) {
 		}
 		if author == "Not Committed Yet" do j.message = "Uncommitted changes"
 		else if author != "" do j.message = fmt.aprintf("%s, %s • %s", author, ago(when_), summary)
+	case .Base: // what the last commit has for a file, unless that is j.what
+		entry := git(j.repo, "ls-tree", "HEAD", "--", j.args[0]) or_break
+		f := strings.fields(entry) // mode, type, id, path
+		if len(f) >= 4 && f[1] == "blob" && f[0] != "120000" do j.message = f[2] // the text of a link is only where it goes
+		if j.ok = j.message != j.what; !j.ok || j.message == "" do break
+		if out, ok := git(j.repo, "cat-file", "--filters", strings.concatenate({"--path=", j.args[0]}), j.message); ok { // as it would be on disk
+			if data := normalize_text(transmute([]u8)out); !is_binary(data) do j.sides[0] = slice.clone(data, runtime.heap_allocator())
+			else do j.binary = true
+		} else do j.binary = true
 	case .Connect:
 		h, there := remote(j.repo)
 		j.text = there
@@ -899,6 +909,7 @@ job_finished :: proc(j: ^Job) {
 		job_free(r.status)
 		r.status = j
 		if b := active_buffer(); b != nil && repo_of(b.path) == r && app.blame_key != {} && app.blame_due == {} do app.blame_due = time.tick_now() // it may be committed now
+		for t in app.tabs do if t.buf != nil && repo_of(t.buf.path) == r do t.buf.base_asked = false
 		for t in app.tabs do if d := t.diff; d != nil && d.repo == r.path && (d.args[1] == "" || strings.has_prefix(d.args[1], ":")) do load_diff(d)
 	case .Log:
 		if r != nil do r.log_running, r.log_failed = false, !j.ok
@@ -991,6 +1002,25 @@ job_finished :: proc(j: ^Job) {
 		}
 		job_free(app.blame)
 		app.blame = j
+	case .Base:
+		app.base_running = false
+		taken := false
+		if j.ok do for t in app.tabs do if b := t.buf; b != nil && b.path == j.text {
+			delete(b.base)
+			delete(b.base_id)
+			b.base, b.base_id = j.sides[0], strings.clone(j.message)
+			clear(&b.base_lines)
+			clear(&b.marks)
+			if j.message != "" && !j.binary {
+				index_lines(b.base, &b.base_lines)
+				resize(&b.marks, len(b.lines))
+				b.marks_old = true
+			}
+			taken = true
+			break
+		}
+		if !taken do delete(j.sides[0])
+		job_free(j)
 	case .Connect:
 		if j.n == 1 do reconnected(j)
 		else do opened_remote(j)

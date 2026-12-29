@@ -33,7 +33,7 @@ test_run :: proc(script: string) {
 			app_tick()
 			frame_build()
 			if win.wake_at != {} && time.tick_diff(win.wake_at, time.tick_now()) >= 0 do win.wake_at = {}
-			if jobs.pending == 0 && !app.disk_files && !app.git.stale && !app.git.stale_log && app.search_due == {} && app.blame_due == {} do break
+			if jobs.pending == 0 && !app.disk_files && !app.git.stale && !app.git.stale_log && app.search_due == {} && app.blame_due == {} && !(active_buffer() != nil && active_buffer().marks_old) do break
 			if time.tick_diff(deadline, time.tick_now()) > 0 do fatal(fmt.tprintf("jobs did not finish: %d pending, disk %v, status %v %v, log %v %v, search %v, blame %v", jobs.pending, app.disk_files, app.git.stale, app.git.running, app.git.stale_log, app.git.log_running, app.search_due != {}, app.blame_due != {}))
 			time.sleep(2 * time.Millisecond)
 		}
@@ -251,6 +251,15 @@ test_run :: proc(script: string) {
 			sb := strings.builder_make()
 			for r, i in d.rows do fmt.sbprintf(&sb, "%s%d:%d%s", i > 0 ? " " : "", r.l, r.r, r.changed ? "*" : "")
 			check(n, "diff", strings.to_string(sb), rest, &failed)
+		case "expect-marks": // lines that are + added or ~ changed, with - above or _ below them where lines were removed
+			sb := strings.builder_make(context.temp_allocator)
+			for m, l in active_buffer().marks {
+				if .Removed_Above in m do fmt.sbprintf(&sb, "-%d ", l + 1)
+				if .Added in m do fmt.sbprintf(&sb, "+%d ", l + 1)
+				if .Changed in m do fmt.sbprintf(&sb, "~%d ", l + 1)
+				if .Removed_Below in m do fmt.sbprintf(&sb, "_%d ", l + 1)
+			}
+			check(n, "marks", strings.trim_space(strings.to_string(sb)), rest, &failed)
 		case "bench": // average time to build and render a frame
 			settle()
 			frame_build()
