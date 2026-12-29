@@ -19,7 +19,7 @@ import "core:time"
 import CF "core:sys/darwin/CoreFoundation"
 import FS "core:sys/darwin/FSEvents"
 
-Job_Kind :: enum {Replace, Status, Log, Op, Diff, Commit_Files, Files, Search, Blame, Branches}
+Job_Kind :: enum {Replace, Status, Log, Op, Diff, Commit_Files, Files, Search, Blame, Branches, Connect, Remotes}
 
 Change :: struct {
 	path, old: string, // relative to the repository
@@ -112,9 +112,19 @@ job_free :: proc(j: ^Job) {
 	free(j)
 }
 
+spawn: sync.Mutex // a pipe must not leak into a process started by another thread
+
 // Runs a program and collects its output. stderr is mixed in when asked for, dropped otherwise.
 run :: proc(dir: string, command: []string, with_stderr := false, env: []string = nil) -> (out: []u8, ok: bool) {
-	@(static) spawn: sync.Mutex // a pipe must not leak into a process started by another thread
+	if h, there := remote(dir); h != nil {
+		ask := make([dynamic]string, context.temp_allocator)
+		append(&ask, "run", there, with_stderr ? "1" : "0", fmt.tprint(len(env)))
+		append(&ask, ..env)
+		append(&ask, ..command)
+		answer, err := call(h, ..ask[:], allocator = context.allocator)
+		if err != nil do return with_stderr ? transmute([]u8)fmt.aprintf("There is no connection to %s: %s", host_label(h), error_text(err)) : nil, false
+		return transmute([]u8)answer[1], answer[0] == "0"
+	}
 	sync.lock(&spawn)
 	r, w, perr := os.pipe()
 	if perr != nil {
@@ -146,7 +156,9 @@ git :: proc(dir: string, args: ..string) -> (string, bool) {
 }
 
 // Hooks and credential helpers expect the PATH of a login shell, which apps opened from the Dock lack.
-op_env :: proc() -> []string {
+op_env :: proc(dir: string) -> []string {
+	OURS :: []string{"GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "GIT_EDITOR=true"}
+	if h, _ := remote(dir); h != nil do return slice.clone(OURS) // added to what a login there has
 	env, _ := os.environ(context.allocator)
 	out := make([dynamic]string)
 	sync.guard(&jobs.path_mutex)
@@ -164,7 +176,7 @@ op_env :: proc() -> []string {
 		append(&out, e)
 	}
 	if jobs.login_path != "" do append(&out, strings.concatenate({"PATH=", jobs.login_path}))
-	append(&out, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "GIT_EDITOR=true")
+	append(&out, ..OURS)
 	return out[:]
 }
 
@@ -179,13 +191,15 @@ job_run :: proc(j: ^Job) {
 		if !j.ok do break
 		parse_status(j, out)
 		dir := strings.concatenate({j.repo, "/.git"})
-		if link, err := os.read_entire_file(dir, context.allocator); err == nil { // a worktree or a submodule has a file that says where it is
+		if link, _, err := file_read(dir); err == nil { // a worktree or a submodule has a file that says where it is
 			dir = strings.trim_space(strings.trim_prefix(string(link), "gitdir: "))
+			h, _ := remote(j.repo)
 			if !strings.has_prefix(dir, "/") do dir = strings.concatenate({j.repo, "/", dir})
+			else if h != nil do dir = strings.concatenate({h.name, dir})
 		}
-		if os.exists(strings.concatenate({dir, "/MERGE_HEAD"})) do j.joining, j.branch_shown = .Merge, fmt.aprintf("%s, merging", j.branch)
+		if file_exists(strings.concatenate({dir, "/MERGE_HEAD"})) do j.joining, j.branch_shown = .Merge, fmt.aprintf("%s, merging", j.branch)
 		for name in ([]string{"/rebase-merge/head-name", "/rebase-apply/head-name"}) {
-			if ref, err := os.read_entire_file(strings.concatenate({dir, name}), context.allocator); err == nil {
+			if ref, _, err := file_read(strings.concatenate({dir, name})); err == nil {
 				j.joining = .Rebase
 				j.branch = strings.trim_prefix(strings.trim_space(string(ref)), "refs/heads/")
 				j.branch_shown = fmt.aprintf("%s, rebasing", j.branch)
@@ -197,7 +211,7 @@ job_run :: proc(j: ^Job) {
 			"--format=%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s", "-z")
 		if j.ok do parse_log(j, out)
 	case .Op:
-		env := op_env()
+		env := op_env(j.repo)
 		j.ok = true
 		for op in j.ops {
 			out, ok := run(j.repo, op, true, env)
@@ -215,7 +229,7 @@ job_run :: proc(j: ^Job) {
 	case .Diff:
 		for arg, i in j.args {
 			data: []u8
-			if arg == "" do data, _, _ = read_text(j.text)
+			if arg == "" do data, _, _, _ = read_text(j.text)
 			else if arg != "-" {
 				out, ok := git(j.repo, "show", arg)
 				if ok do data = normalize_text(transmute([]u8)out)
@@ -262,8 +276,9 @@ job_run :: proc(j: ^Job) {
 		for s in strings.split_lines(out) do if s != "" && !strings.has_suffix(s, "/HEAD") && s != "origin" do append(&j.files, s)
 	case .Blame:
 		range := fmt.aprintf("%d,%d", j.n, j.n)
+		_, path := remote(j.text)
 		out: string
-		out, j.ok = git(j.repo, "blame", "-p", "-L", range, "--", j.text)
+		out, j.ok = git(j.repo, "blame", "-p", "-L", range, "--", path)
 		author, summary: string
 		when_: i64
 		for l in strings.split_lines(out) {
@@ -273,6 +288,28 @@ job_run :: proc(j: ^Job) {
 		}
 		if author == "Not Committed Yet" do j.message = "Uncommitted changes"
 		else if author != "" do j.message = fmt.aprintf("%s, %s • %s", author, ago(when_), summary)
+	case .Connect:
+		h, there := remote(j.repo)
+		j.text = there
+		j.message = connect(h)
+		if j.ok = j.message == ""; !j.ok || j.n == 1 do break // only to have the connection back
+		out, err := call(h, "open", there, allocator = context.allocator)
+		if j.ok = err == nil; !j.ok {
+			j.message = strings.clone(error_text(err))
+			break
+		}
+		j.args = {strings.concatenate({h.name, out[1] == "/" ? "" : out[1]}), out[0]}
+		if out[2] != "" do j.branch = strings.concatenate({h.name, out[2]}) // the repository of a file
+	case .Remotes:
+		h, there := remote(j.repo)
+		j.message = connect(h)
+		if j.message != "" do break
+		out, err := call(h, "list", there, allocator = context.allocator)
+		if j.ok = err == nil; !j.ok {
+			j.message = strings.clone(error_text(err))
+			break
+		}
+		append(&j.files, ..out)
 	}
 }
 
@@ -395,6 +432,11 @@ Dir_Entry :: struct {name: string, dir: bool}
 
 read_dir :: proc(path: string, allocator := context.allocator) -> []Dir_Entry {
 	out := make([dynamic]Dir_Entry, allocator)
+	if h, there := remote(path); h != nil {
+		found, err := call(h, "dirs", there)
+		if err == nil do for f in found[1:] do append(&out, Dir_Entry{strings.clone(f[1:], allocator), f[0] == 'd'})
+		return out[:]
+	}
 	d := posix.opendir(strings.clone_to_cstring(path, context.temp_allocator))
 	if d == nil do return nil
 	defer posix.closedir(d)
@@ -434,6 +476,11 @@ list_files :: proc(j: ^Job) {
 				if n > 0 && out[n - 1] != '/' do append(files, name == "" ? out[:n] : strings.concatenate({name, "/", out[:n]}))
 				out = out[n + 1:]
 			}
+			return
+		}
+		if h, there := remote(dir); h != nil {
+			found, _ := call(h, "walk", there, allocator = context.allocator)
+			for f in found do append(files, name == "" ? f : strings.concatenate({name, "/", f}))
 			return
 		}
 		walk :: proc(j: ^Job, rel: string, files: ^[dynamic]string, depth: int) {
@@ -476,6 +523,11 @@ MAX_HITS :: 5000
 MAX_SEARCH_SIZE :: 8*1024*1024
 
 search_files :: proc(j: ^Job) {
+	if h, there := remote(j.repo); h != nil {
+		search_remote(j, h, there)
+		slice.sort_by(j.hits, proc(a, b: File_Hits) -> bool {return less_nocase(a.path, b.path)})
+		return
+	}
 	WORKERS :: 6
 	Shared :: struct {
 		j:       ^Job,
@@ -584,6 +636,7 @@ refresh_git :: proc(only: ^Repo = nil, log := true) {
 // Starts the git jobs that are due: the current repository first, the others a few at a time.
 // Only the current one needs its graph, the others get theirs when they are switched to.
 repos_pump :: proc() {
+	if remote_down(app.root) do return // they stay stale until it is back
 	AT_ONCE :: 4
 	running := 0
 	for r in app.repos do if r.running do running += 1
@@ -772,10 +825,9 @@ replace_closed :: proc(j: ^Job) { // the files that are not open, on a thread
 		path := strings.concatenate({j.repo, "/", rel})
 		strings.builder_reset(&sb)
 		n := 0
-		cpath := strings.clone_to_cstring(path, context.temp_allocator)
-		st: posix.stat_t
-		if posix.lstat(cpath, &st) != .OK || !posix.S_ISREG(st.st_mode) || st.st_size >= MAX_SEARCH_SIZE do continue
-		raw, err := os.read_entire_file(path, runtime.heap_allocator())
+		kind, size, _, stat_err := file_stat(path, link = true)
+		if stat_err == nil && (kind != 'f' || size >= MAX_SEARCH_SIZE) || stat_err == .Not_Exist do continue
+		raw, _, err := file_read(path, runtime.heap_allocator())
 		defer delete(raw, runtime.heap_allocator())
 		if err == nil {
 			if is_binary(raw) do continue
@@ -786,7 +838,7 @@ replace_closed :: proc(j: ^Job) { // the files that are not open, on a thread
 			end: int
 			_, end, n = replace_matches(&sb, raw, needle, with, j.match_case)
 			strings.write_bytes(&sb, raw[end:])
-			err = os.write_entire_file(path, sb.buf[:])
+			err = file_write(path, sb.buf[:])
 		}
 		if err != nil {
 			j.failed += 1
@@ -880,7 +932,7 @@ job_finished :: proc(j: ^Job) {
 			delete(r.draft)
 			r.draft = ""
 		}
-		for t in app.tabs do if t.buf != nil do buffer_reload(t.buf)
+		buffers_reload()
 		tree_build()
 		if r != nil do refresh_git(r)
 		job_free(j)
@@ -939,6 +991,11 @@ job_finished :: proc(j: ^Job) {
 		}
 		job_free(app.blame)
 		app.blame = j
+	case .Connect:
+		if j.n == 1 do reconnected(j)
+		else do opened_remote(j)
+		job_free(j)
+	case .Remotes: remotes_loaded(j)
 	}
 }
 
@@ -1009,7 +1066,12 @@ repo_free :: proc(r: ^Repo) {
 repos_scan :: proc() {
 	paths := make([dynamic]string, context.temp_allocator)
 	has_git :: proc(dir: string) -> bool {return os.exists(strings.concatenate({dir, "/.git"}, context.temp_allocator))}
-	if app.root != "" && has_git(app.root) { // it and those up to two folders down, also in ignored folders
+	if h, there := remote(app.root); h != nil {
+		out, err := call(h, "repos", there)
+		if err != nil do return
+		app.multi = out[0] == "1"
+		for p in out[1:] do append(&paths, strings.concatenate({h.name, p}, context.temp_allocator))
+	} else if app.root != "" && has_git(app.root) { // it and those up to two folders down, also in ignored folders
 		append(&paths, app.root)
 		for e in read_dir(app.root, context.temp_allocator) do if e.dir && e.name[0] != '.' && e.name != "node_modules" && e.name != "vendor" {
 			dir := strings.concatenate({app.root, "/", e.name}, context.temp_allocator)
@@ -1028,7 +1090,7 @@ repos_scan :: proc() {
 		app.multi = len(paths) > 0
 	}
 	// Last, because a folder of repositories can itself be inside a repository, which ignores it.
-	if len(paths) == 0 do if repo := find_repo(app.root); repo != "" do append(&paths, repo)
+	if len(paths) == 0 && !strings.has_prefix(app.root, "ssh://") do if repo := find_repo(app.root); repo != "" do append(&paths, repo)
 	same := len(paths) == len(app.repos)
 	if same do for r, i in app.repos do if r.path != paths[i] do same = false
 	if same do return
@@ -1110,19 +1172,37 @@ follow_tab :: proc() {
 Tree_Row :: struct {path, name: string, dir, open: bool, depth: int}
 
 tree_build :: proc() {
+	lists := make(map[string][]string, context.temp_allocator) // of folders on another computer, asked for all at once
+	if h, there := remote(app.root); h != nil {
+		ask := make([dynamic]string, context.temp_allocator)
+		append(&ask, "dirs", there)
+		for path in app.expanded do if under(path, app.root) && path != app.root do append(&ask, path[len(h.name):])
+		out, err := call(h, ..ask[:])
+		if err != nil && len(app.tree) > 0 && under(app.tree[0].path, app.root) do return // what it was is better than nothing
+		if err == nil do for dir, i in ask[1:] {
+			n := number_in(out[0])
+			lists[i == 0 ? app.root : strings.concatenate({h.name, dir}, context.temp_allocator)] = out[1:][:n]
+			out = out[1 + n:]
+		}
+	}
 	free_all(virtual.arena_allocator(&app.tree_arena))
 	a := virtual.arena_allocator(&app.tree_arena)
 	app.tree = make([dynamic]Tree_Row, a)
 	if app.root == "" do return
-	walk :: proc(dir: string, depth: int, a: runtime.Allocator) {
-		for e in read_dir(dir, a) {
+	walk :: proc(dir: string, depth: int, a: runtime.Allocator, lists: map[string][]string) {
+		entries: []Dir_Entry
+		if strings.has_prefix(dir, "ssh://") {
+			entries = make([]Dir_Entry, len(lists[dir]), context.temp_allocator)
+			for f, i in lists[dir] do entries[i] = {strings.clone(f[1:], a), f[0] == 'd'}
+		} else do entries = read_dir(dir, a)
+		for e in entries {
 			path := strings.concatenate({dir, "/", e.name}, a)
 			open := e.dir && app.expanded[path]
 			append(&app.tree, Tree_Row{path, e.name, e.dir, open, depth})
-			if open && depth < 40 do walk(path, depth + 1, a)
+			if open && depth < 40 do walk(path, depth + 1, a, lists)
 		}
 	}
-	walk(app.root, 0, a)
+	walk(app.root, 0, a, lists)
 }
 
 tree_toggle :: proc(path: string) {
@@ -1170,6 +1250,12 @@ watch_start :: proc() {
 		FS.EventStreamRelease(app.stream)
 		app.stream = nil
 	}
+	if h, there := remote(app.root); h != nil {
+		git := !app.multi && app.git.path != "" && app.git.path != app.root ? strings.concatenate({app.git.path[len(h.name):], "/.git"}, context.temp_allocator) : ""
+		if git == "" do call(h, "watch", there)
+		else do call(h, "watch", there, git)
+		return
+	}
 	if app.root == "" || win.headless do return
 	paths := [2]CF.StringRef{cfstr(app.root), nil}
 	n: CF.Index = 1
@@ -1183,31 +1269,29 @@ watch_start :: proc() {
 		context = win.ctx
 		list := ([^]cstring)(paths)
 		flags := ([^]FS.EventStreamEventFlags)(flags)
-		wake := false
-		for i in 0 ..< count {
-			p := string(list[i])
-			r := repo_of(p)
-			lost := flags[i] & {.MustScanSubDirs, .UserDropped, .KernelDropped} != {} // anything below may have changed
-			if at := strings.index(p, "/.git/"); at >= 0 {
-				rest := p[at + 6:]
-				if strings.has_prefix(rest, "objects") || strings.has_prefix(rest, "logs") || strings.has_prefix(rest, "hooks") do continue
-				if r != nil do r.stale, r.stale_log = true, true
-				if strings.has_prefix(rest, "modules/") && !strings.contains(rest, "/objects") && !strings.contains(rest, "/logs") {
-					for o in app.repos do o.stale, o.stale_log = true, true // of a submodule, kept in the outer repository
-				}
-			} else {
-				app.disk_files = true
-				if r != nil do r.stale = true
-			}
-			// a repository that the outer one does not ignore, such as a submodule, is a change there too
-			if r != nil && r != app.repos[0] && under(r.path, app.repos[0].path) && mark_in(app.repos[0], r.path) != '!' do app.repos[0].stale = true
-			if lost do for o in app.repos do if r == nil || o == r do o.stale, o.stale_log = true, true
-			wake = true
-		}
-		if wake do wake_main()
+		for i in 0 ..< count do disk_event(string(list[i]), flags[i] & {.MustScanSubDirs, .UserDropped, .KernelDropped} != {})
+		wake_main()
 	}, nil, list, ~FS.EventStreamEventId(0), 0.25, {.NoDefer})
 	FS.EventStreamScheduleWithRunLoop(app.stream, CF.RunLoopGetMain(), CF.StringRef(CF.kRunLoopCommonModes))
 	FS.EventStreamStart(app.stream)
+}
+
+disk_event :: proc(p: string, lost: bool) { // lost: anything below may have changed
+	r := repo_of(p)
+	if at := strings.index(p, "/.git/"); at >= 0 {
+		rest := p[at + 6:]
+		if strings.has_prefix(rest, "objects") || strings.has_prefix(rest, "logs") || strings.has_prefix(rest, "hooks") do return
+		if r != nil do r.stale, r.stale_log = true, true
+		if strings.has_prefix(rest, "modules/") && !strings.contains(rest, "/objects") && !strings.contains(rest, "/logs") {
+			for o in app.repos do o.stale, o.stale_log = true, true // of a submodule, kept in the outer repository
+		}
+	} else {
+		app.disk_files = true
+		if r != nil do r.stale = true
+	}
+	// a repository that the outer one does not ignore, such as a submodule, is a change there too
+	if r != nil && r != app.repos[0] && under(r.path, app.repos[0].path) && mark_in(app.repos[0], r.path) != '!' do app.repos[0].stale = true
+	if lost do for o in app.repos do if r == nil || o == r do o.stale, o.stale_log = true, true
 }
 
 // --- session: one small text file per folder, plus the name of the last folder
@@ -1266,7 +1350,7 @@ session_load :: proc() {
 		case "open": app.expanded[strings.clone(value)] = true
 		case "tab":
 			f := strings.split_n(value, " ", 4, context.temp_allocator)
-			if len(f) != 4 || !os.is_file(f[3]) do continue
+			if len(f) != 4 || !strings.has_prefix(f[3], "ssh://") && !os.is_file(f[3]) do continue
 			b, _ := buffer_open(f[3])
 			if b == nil do continue
 			b.cursor = snap(b, parse_uint(f[1]))

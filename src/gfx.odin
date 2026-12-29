@@ -1,7 +1,7 @@
 package slab
 
 // Everything on screen is a list of Quads (solid, rounded, or a glyph from the atlas) that the CPU
-// draws into one of two surfaces shared with the window server. Metal would cost 10 to 60 MB more
+// draws into one of a few surfaces shared with the window server. Metal would cost 10 to 60 MB more
 // and a shader compile, for frames that take a few milliseconds here.
 // Layout is in points; quads are in pixels.
 
@@ -73,9 +73,9 @@ Icon_Key :: struct {name: string, size: f32}
 
 gfx: struct {
 	layer:         ^CA.Layer,
-	surfaces:      [2]rawptr, // the back one is drawn, then handed to the window server
+	surfaces:      [3]rawptr, // the back one is drawn, then handed to the window server. The third is only there while something scrolls
 	surface_size:  [2]int,
-	back:          int,
+	back, front:   int,       // front is the last one handed over
 	atlas:         [ATLAS_SIZE*ATLAS_SIZE]u8,
 	quads:         [MAX_QUADS]Quad,
 	quad_count:    int,
@@ -732,6 +732,28 @@ gfx_surface :: proc() -> rawptr {
 			if s != nil do CF.Release(CF.TypeRef(s))
 			s = nil
 		}
+		gfx.front = -1
+	}
+	// One that is not on screen. With two, a frame often has to wait until the display lets go of the other one, and
+	// comes too late for the next refresh.
+	for try in 0 ..< 100 {
+		if try > 0 do time.sleep(200*time.Microsecond)
+		count, free, empty := 0, -1, -1
+		for s, i in gfx.surfaces {
+			if s == nil {
+				empty = i
+				continue
+			}
+			count += 1
+			if i == gfx.front do continue
+			gfx.back = i // if none gets free in time
+			if !IOSurfaceIsInUse(s) do free = i
+		}
+		if free < 0 && count < (win.linked ? 3 : 2) do free = empty
+		if free >= 0 {
+			gfx.back = free
+			break
+		}
 	}
 	if gfx.surfaces[gfx.back] == nil {
 		d := NS.MutableDictionary.alloc()->init()
@@ -757,14 +779,19 @@ gfx_draw_surface :: proc(surface: rawptr) {
 gfx_present :: proc(in_live_resize: bool) {
 	surface := gfx_surface()
 	if surface == nil do return
-	// Still on screen until the display refreshes: this is what paces scrolling to the display.
-	for i := 0; i < 100 && bool(IOSurfaceIsInUse(surface)); i += 1 do time.sleep(200*time.Microsecond)
-
 	gfx_draw_surface(surface)
 	intrinsics.objc_send(nil, CA_Transaction, "begin")
 	intrinsics.objc_send(nil, CA_Transaction, "setDisableActions:", NS.BOOL(true))
 	intrinsics.objc_send(nil, gfx.layer, "setContents:", NS.id(surface))
 	intrinsics.objc_send(nil, CA_Transaction, "commit")
 	if !in_live_resize do intrinsics.objc_send(nil, CA_Transaction, "flush") // a live resize commits together with the window
-	gfx.back = 1 - gfx.back
+	gfx.front = gfx.back
+}
+
+// Scrolling is over: two surfaces are enough.
+gfx_trim :: proc() {
+	for s in gfx.surfaces do if s == nil do return
+	i := (gfx.front + 1)%len(gfx.surfaces)
+	CF.Release(CF.TypeRef(gfx.surfaces[i]))
+	gfx.surfaces[i] = nil
 }

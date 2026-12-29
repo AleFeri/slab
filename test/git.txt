@@ -139,7 +139,7 @@ sh test "$(git branch --show-current)" = feature
 
 # changed lines that don't fit in half of the window are stacked, the removed ones first
 size 1200 800
-sh printf 'one\ntwo of the lines that are much too long for one half of the window, 1\nthree of these lines, also long, longer than the half that it would have, 2\nfour\n' > wide.txt; git add wide.txt; git commit -qm wide; sed -i '' -e 's/, 1/, one/' -e 's/, 2/, two/' wide.txt; echo five >> wide.txt
+sh printf 'one\ntwo of the lines that are much too long for one half of the window, 1\nthree of these lines, also long, longer than the half that it would have, 2\nfour\n' > wide.txt; git add wide.txt; git commit -qm wide; sed -i.bak -e 's/, 1/, one/' -e 's/, 2/, two/' wide.txt; rm wide.txt.bak; echo five >> wide.txt
 wait
 changes wide.txt
 wait
@@ -165,6 +165,34 @@ wait
 changes wide.txt
 wait
 expect-diff 0:0 1:1*
+
+# where the changes of a diff are: which one of how many, and marks on the scrollbar that a click goes to
+sh git checkout -q . ; sed -i.bak -e '50s/of/in/' -e '200d' -e '350s/$/\\nadded/' docs/long.txt; rm docs/long.txt.bak; perl -pi -e 's/\\n/\n/' docs/long.txt
+wait
+changes docs/long.txt
+wait
+expect-text 1 of 3
+expect-text +2
+expect-text −2
+key cmd+g
+expect-text 2 of 3
+click 853 669
+expect-text 3 of 3
+click 853 422
+expect-text 2 of 3
+# scrolled to where none of them is the current one
+move 300 400
+scroll 1500
+expect-text 3 changes
+key shift+cmd+g
+expect-text 2 of 3
+# the thumb can still be dragged where it covers a mark
+press 853 422
+drag 853 300
+expect-text 3 changes
+# next to the marks it is a scrollbar
+click 853 180
+expect-text 1 of 3
 
 # a deleted file is not offered, and an open commit says who made it
 sh git checkout -q . ; echo x > gone-soon.txt; git add gone-soon.txt; git commit -qm "Going" gone-soon.txt

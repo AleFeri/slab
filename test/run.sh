@@ -1,14 +1,24 @@
 #!/bin/sh
 # Builds a debug version and runs the scripts next to this file, in parallel.
-cd "$(dirname "$0")/.." && ./build.sh debug || exit 1
+cd "$(dirname "$0")/.." && { [ "$SLAB_BUILT" ] || ./build.sh debug; } || exit 1
 export GIT_EDITOR=false GIT_SEQUENCE_EDITOR=false # the app has to bring its own
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-all="edit keys dividers git conflicts files replace repos changes nested"
+# "test/run.sh remote" does the same through remote.py, as if the folders were on another computer
+export SLAB_SSH="$PWD/test/ssh.sh"
+prefix=; [ "$1" = remote ] && prefix=ssh://test@here
+all="edit keys dividers git conflicts files replace repos changes nested remote"
 for t in $all; do (
 	folder=/work; [ $t = nested ] && folder=
-	fixture=test/fixture.sh; case $t in repos|changes|nested) fixture=test/fixture-repos.sh;; esac
+	fixture=test/fixture.sh; case $t in repos|changes|nested|remote) fixture=test/fixture-repos.sh;; esac
 	$fixture "$tmp/slab-fixture-$t" 2>&1
-	SLAB_STATE="$tmp/state-$t" build/slab.app/Contents/MacOS/slab --script test/$t.txt "$tmp/slab-fixture-$t$folder" >"$tmp/$t.log" 2>&1
+	mkdir "$tmp/state-$t"
+	set -- "$prefix$tmp/slab-fixture-$t$folder"
+	[ $t = remote ] && echo "test@here:$tmp/slab-fixture-$t/work" >"$tmp/state-$t/remotes" && set -- # opens it itself
+	script=test/$t.txt
+	if [ "$prefix" ]; then # there is no Finder on the other side
+		script="$tmp/$t.txt"; sed 's/Reveal in Finder, //; s/^\(expect-menu Reveal\) on/\1 off/' test/$t.txt >"$script"
+	fi
+	SLAB_STATE="$tmp/state-$t" build/slab.app/Contents/MacOS/slab --script "$script" "$@" >"$tmp/$t.log" 2>&1
 	echo $? >"$tmp/$t.code"
 ) & done; wait
 status=0

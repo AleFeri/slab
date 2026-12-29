@@ -34,7 +34,7 @@ test_run :: proc(script: string) {
 			frame_build()
 			if win.wake_at != {} && time.tick_diff(win.wake_at, time.tick_now()) >= 0 do win.wake_at = {}
 			if jobs.pending == 0 && !app.disk_files && !app.git.stale && !app.git.stale_log && app.search_due == {} && app.blame_due == {} do break
-			if time.tick_diff(deadline, time.tick_now()) > 0 do fatal("jobs did not finish")
+			if time.tick_diff(deadline, time.tick_now()) > 0 do fatal(fmt.tprintf("jobs did not finish: %d pending, disk %v, status %v %v, log %v %v, search %v, blame %v", jobs.pending, app.disk_files, app.git.stale, app.git.running, app.git.stale_log, app.git.log_running, app.search_due != {}, app.blame_due != {}))
 			time.sleep(2 * time.Millisecond)
 		}
 	}
@@ -59,7 +59,7 @@ test_run :: proc(script: string) {
 		case "size":
 			f := strings.fields(rest)
 			gfx_fit(f32(parse_uint(f[0])), f32(parse_uint(f[1])), 2)
-		case "open": open_path(strings.has_prefix(rest, "/") ? rest : strings.concatenate({app.root, "/", rest}))
+		case "open": open_path(strings.has_prefix(rest, "/") || strings.has_prefix(rest, "ssh://") ? rest : strings.concatenate({app.root, "/", rest}))
 		case "type":
 			for r in unescape(rest) {
 				bytes, w := runtime.encode_rune(r)
@@ -226,7 +226,7 @@ test_run :: proc(script: string) {
 			check(n, "selection", got, unescape(rest), &failed)
 		case "expect-file":
 			name, _, want := strings.partition(rest, " ")
-			got, _ := os.read_entire_file(strings.concatenate({app.root, "/", name}), context.allocator)
+			got, _, _ := file_read(strings.concatenate({app.root, "/", name}))
 			want, _ = strings.replace_all(want, `\r`, "\r")
 			check(n, name, string(got), unescape(want), &failed)
 		case "expect-tab": check(n, "tab", len(app.tabs) == 0 ? "none" : base_name(active_buffer() != nil ? active_buffer().path : app.tabs[app.active].diff.path), rest, &failed)

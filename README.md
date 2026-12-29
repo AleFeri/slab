@@ -4,7 +4,7 @@ A small, fast code editor for macOS: tabs, file tree, project search, git with s
 Written in Odin on plain AppKit and CoreText. No extensions, language servers or linting.
 
 Measured on an M4 with `./bench.sh`, full-screen window: first frame about 100 ms after launch, about 65 MB of
-memory (44 MB of that is the window's two pixel buffers). The first launch after a build is slower.
+memory (44 MB of that is the window's two pixel buffers; while something scrolls there is a third). The first launch after a build is slower.
 
 ## Download
 
@@ -22,7 +22,9 @@ Needs macOS 14 or later (only tried on Apple silicon), [Odin](https://odin-lang.
     ./build.sh                                      # build/slab.app
     ./install.sh                                    # build, copy to /Applications, add the slab command
     slab FOLDER                                     # or a file, or nothing for the last folder
+    slab user@host:FOLDER                           # on another computer, over ssh
     test/run.sh                                     # scripted tests on throwaway repositories
+    test/run.sh remote                              # the same ones through the code for other computers
     icon/make.sh                                    # redraw the icon after changing icon/icon.swift
     ./bench.sh FOLDER                               # startup time and memory
 
@@ -33,6 +35,7 @@ Needs macOS 14 or later (only tried on Apple silicon), [Odin](https://odin-lang.
 | ⌘P, ⌃G | go to file, go to line |
 | ⌘R | switch repository, when the folder holds several |
 | ⌘O, ⌘N | open folder or file, new file (`a/b/c.ts` makes the folders) |
+| ⇧⌘O | open a repository on another computer |
 | ⌘F, ⌘G, ⇧⌘G | find in the file or the diff, next, previous; without find, the next and previous change of a diff |
 | ⇧⌘F, ⇧⌘E, ⌃⇧G | search in files, files, source control |
 | ⇧⌘H, ⌘↩ | replace in files, replace all in files (in the replace box; asks first) |
@@ -47,6 +50,7 @@ Every command but ⌘1–9 is also in the menu bar.
 
 A diff shows both sides next to each other, or the removed lines above the added ones where the window is too narrow for that.
 The button at its top, or Diff Side by Side in the View menu, changes that.
+Its top says how many changes there are and which one this is; marks on the scrollbar show where they are, and a click on one goes there.
 In a diff the arrows scroll. The text of either side can be selected and copied, with the mouse or with ⇧ and the arrows;
 ⌘← and ⌘→ go to a side. ↩ opens the file.
 
@@ -60,6 +64,17 @@ directly inside the folder count.
 
 If the folder is a repository itself, those inside it are listed too: up to two folders down, also when it ignores them,
 but not in `vendor` or `node_modules`.
+
+### Another computer
+
+⇧⌘O opens a folder on a computer you reach with ssh. Type `user@host:folder` once, such as `me@server:code`; from then on
+⇧⌘O lists the repositories in it, and the folder itself to have them all in one window. The places are lines in the file
+`remotes` in the session folder.
+
+Everything works as it does here, except Reveal in Finder. The other computer needs git and Python 3; nothing is installed
+on it. ssh cannot ask for a password from here, so log in with a key, and connect once in a terminal to accept the host.
+
+If the connection drops, slab connects again by itself. You can go on editing; what is not saved yet is saved then.
 
 ## Good to know
 
@@ -81,9 +96,11 @@ Replace All changes files that are not open directly on disk, in the background;
 - `main.odin` window, events, startup. `gfx.odin` glyph atlas and the renderer, which draws on the CPU into an IOSurface:
   a full frame takes 1–2 ms, and a Metal device alone cost more memory and startup time.
 - `ui.odin` builds the whole frame from scratch each time something changes; nothing runs while idle.
+  While something scrolls, the display's refresh sets the pace (`scroll_tick` in `main.odin`).
 - `items.odin` what is on screen, for Tab, the lists and tooltips.
 - `app.odin` state and commands. `buffer.odin` text and undo. `highlight.odin` a hand-written highlighter.
 - `project.odin` background jobs: git, search, file list, file watching. `diff.odin` line and word diffs.
+- `remote.odin` files and git on another computer: one ssh for each, which runs `remote.py` there.
 - `test.odin` runs `test/*.txt` through the same input and drawing code, without a window.
 
 Session files live in the folder `SLAB_STATE` names, or Application Support.

@@ -23,13 +23,15 @@ Tab :: struct {
 }
 View :: enum {Files, Search, Git}
 Focus :: enum {Editor, Find, Replace, Search, Search_With, Commit, Palette, List, Control} // the rows of the sidebar, or the button app.control
-Palette :: enum {None, Files, Branches, Repos, New_File, New_Folder, Rename}
+Palette :: enum {None, Files, Branches, Repos, Remotes, New_File, New_Folder, Rename}
 Pal_Item :: struct {
 	label: string,
 	score: int,
 	all:   bool, // a file of another repository, the label starts with its name
 	repo:  ^Repo,
-	create: bool, // a branch that is not there yet
+	create: bool, // a branch that is not there yet, a place that is not in the list
+	path:   string, // of a folder on another computer
+	more:   string,
 }
 Menu :: enum {None, Tree, Tab, Change, File, Commit}
 Ask :: enum {None, Discard, Discard_All, Trash, Replace_All, Stage, Abort}
@@ -90,6 +92,9 @@ app: struct {
 	all_loading:  bool,
 	search_all:   bool, // not just the current repository
 	op_running:   string,
+	remotes:      [dynamic]^Job, // the places on other computers, see remote.odin
+	opening:      string, // the computer we are connecting to, to open something there
+	open_gen:     int,
 	leave:        bool, // the last key was esc in the text
 	git_scroll, log_scroll, search_scroll: f32,
 	git_list_h:   f32,
@@ -130,8 +135,14 @@ app_init :: proc(target: string) {
 	_ = virtual.arena_init_growing(&app.tree_arena, 256*1024)
 
 	path := ""
-	if target != "" do path = real_path(target)
+	if p := remote_path(target); p != "" && !os.exists(target) do path = strings.clone(p, context.temp_allocator)
+	else if target != "" do path = real_path(target)
 	else if last, err := os.read_entire_file(session_path("last"), context.temp_allocator); err == nil do path = string(last)
+	if app.zoom == 0 do app.zoom = 1
+	if strings.has_prefix(path, "ssh://") {
+		open_remote(path)
+		return
+	}
 	file := ""
 	if path != "" && !os.is_dir(path) {
 		file = path
@@ -139,10 +150,10 @@ app_init :: proc(target: string) {
 	}
 	if path != "" && os.is_dir(path) do set_root(path)
 	if file != "" do open_file(file)
-	if app.zoom == 0 do app.zoom = 1
 }
 
 real_path :: proc(path: string) -> string {
+	if strings.has_prefix(path, "ssh://") do return path // it was made there
 	c := posix.realpath(strings.clone_to_cstring(path, context.temp_allocator))
 	if c == nil do return path
 	defer posix.free(rawptr(c))
@@ -186,7 +197,14 @@ set_root :: proc(path: string) {
 }
 
 open_path :: proc(path: string) {
-	if os.is_dir(path) do set_root(path)
+	app.open_gen += 1 // this instead of what we may be connecting for
+	delete(app.opening)
+	app.opening = ""
+	if p := remote_path(path); p != "" {
+		if under(p, app.root) && !remote_down(p) && !is_dir(p) do open_file(p)
+		else do open_remote(p)
+	}
+	else if os.is_dir(path) do set_root(path)
 	else do open_file(path)
 }
 
@@ -288,7 +306,7 @@ open_change :: proc(c: Change, staged: bool) {
 	old := c.old != "" ? c.old : c.path
 	if is_conflict(c) {
 		path := strings.concatenate({app.git.path, "/", c.path}, context.temp_allocator)
-		if os.exists(path) { // at the first place to look at
+		if file_exists(path) { // at the first place to look at
 			open_file(path)
 			if b := active_buffer(); b != nil && b.path == path do for l in 0 ..< len(b.lines) do if is_marker(line_string(b, l)) {
 				go_to(b, l, 0, 0)
@@ -355,10 +373,11 @@ app_tick :: proc() {
 	clear(&jobs.done)
 	sync.unlock(&jobs.mutex)
 	for j in done do job_finished(j)
+	remote_tick()
 
 	if app.disk_files {
 		app.disk_files = false
-		for t in app.tabs do if t.buf != nil do buffer_reload(t.buf)
+		buffers_reload()
 		repos_scan()
 		tree_build()
 		job_free(app.files)
@@ -374,7 +393,7 @@ app_tick :: proc() {
 	due :: proc(at, now: time.Tick) -> bool {return at != {} && time.tick_diff(at, now) >= 0}
 
 	// autosave a second after the last edit of each buffer
-	for t in app.tabs do if b := t.buf; b != nil && b.dirty && !b.conflict {
+	for t in app.tabs do if b := t.buf; b != nil && b.dirty && !b.conflict && !remote_down(b.path) {
 		left := AUTOSAVE_DELAY - time.tick_diff(b.last_edit, now)
 		if left <= 0 {
 			buffer_save(b)
@@ -413,7 +432,7 @@ app_tick :: proc() {
 			}
 		} else if app.blame_due != {} do wake_in(time.tick_diff(now, app.blame_due))
 	} else if b != nil && b.dirty {
-		app.blame_key = {}
+		app.blame_key, app.blame_due = {}, {}
 		job_free(app.blame)
 		app.blame = nil
 	}
@@ -501,7 +520,7 @@ ask_stage :: proc(path: string) {
 	path := strings.clone(path, context.temp_allocator)
 	marked := make([dynamic]string, context.temp_allocator)
 	for c in app.git.status.changes do if is_conflict(c) && (path == "" || path == c.path) {
-		data, _ := os.read_entire_file(strings.concatenate({app.git.path, "/", c.path}, context.temp_allocator), context.temp_allocator)
+		data, _, _ := file_read(strings.concatenate({app.git.path, "/", c.path}, context.temp_allocator), context.temp_allocator)
 		text := string(data)
 		for l in strings.split_lines_iterator(&text) do if strings.has_prefix(l, "<<<<<<< ") || strings.has_prefix(l, ">>>>>>> ") {
 			append(&marked, strings.clone(c.path, context.temp_allocator))
@@ -560,7 +579,7 @@ context_menu :: proc(menu: Menu, target: string) {
 	win.redraw = true
 	names := make([dynamic]string, context.temp_allocator)
 	inside := target != app.root && under(target, app.root)
-	there := menu != .Commit && os.exists(target)
+	there := menu != .Commit && file_exists(target)
 	switch menu {
 	case .None:
 	case .Tree: append(&names, "New File…", "New Folder…", "")
@@ -568,19 +587,19 @@ context_menu :: proc(menu: Menu, target: string) {
 	case .Commit: append(&names, "Copy Hash")
 	case .File: if there do append(&names, "Open File", "")
 	case .Change:
-		if there && !os.is_dir(target) do append(&names, "Open File", "")
+		if there && !is_dir(target) do append(&names, "Open File", "")
 		_, c := current_change()
 		append(&names, app.picked.staged ? "Unstage" : "Stage")
 		if !app.picked.staged && !is_conflict(c) do append(&names, "Discard Changes…")
 		append(&names, "")
 	}
-	if there do append(&names, "Reveal in Finder")
+	if there && !strings.has_prefix(target, "ssh://") do append(&names, "Reveal in Finder")
 	if menu != .Commit do append(&names, "Copy Path")
 	if menu != .Commit && inside do append(&names, "Copy Relative Path")
 	if menu == .Tree && inside do append(&names, "", "Rename…", "Move to Trash…")
 	i := popup_menu(names[:])
 	if i < 0 do return
-	folder := os.is_dir(target) ? target : dir_name(target)
+	folder := is_dir(target) ? target : dir_name(target)
 	switch names[i] {
 	case "New File…": open_palette(.New_File, folder)
 	case "New Folder…": open_palette(.New_Folder, folder)
@@ -647,6 +666,7 @@ open_palette :: proc(mode: Palette, path := "", initial := "") {
 	case .Files:
 		app.pal.anchor = app.pal.cursor
 		if app.files == nil do load_files()
+	case .Remotes: remotes_load()
 	case .Branches: job_start(job_make(.Branches, app.git.path))
 	case .Rename:
 		name := base_name(path)
@@ -694,6 +714,24 @@ palette_update :: proc() {
 			if score >= 0 do append(&app.pal_items, Pal_Item{label = r.name, score = score, repo = r})
 		}
 		slice.stable_sort_by(app.pal_items[:], proc(a, b: Pal_Item) -> bool {return a.score > b.score})
+		app.pal_sel = clamp(app.pal_sel, 0, max(len(app.pal_items) - 1, 0))
+		return
+	}
+	if app.pal_mode == .Remotes {
+		typed := strings.trim_space(string(app.pal.text[:]))
+		needle := strings.to_lower(typed, context.temp_allocator)
+		for j in app.remotes do for f, i in j.files {
+			h, _ := remote(j.repo)
+			folder := j.files[0] == "/" ? "" : j.files[0]
+			label := i > 0 ? f[1:] : f == "/" ? f : base_name(f)
+			score := needle == "" ? 0 : fuzzy(needle, label)
+			if score < 0 do continue
+			more := i == 0 ? fmt.tprintf("%s, the whole folder", host_label(h)) : f[0] == 'g' ? host_label(h) : fmt.tprintf("%s, no repository", host_label(h))
+			a := virtual.arena_allocator(&j.arena)
+			append(&app.pal_items, Pal_Item{label = label, score = score, path = strings.concatenate({h.name, folder, i > 0 ? "/" : "", i > 0 ? label : ""}, a), more = strings.clone(more, a)})
+		}
+		if needle != "" do slice.stable_sort_by(app.pal_items[:], proc(a, b: Pal_Item) -> bool {return a.score > b.score})
+		if remote_path(typed) != "" do append(&app.pal_items, Pal_Item{label = "", create = true}) // what is typed
 		app.pal_sel = clamp(app.pal_sel, 0, max(len(app.pal_items) - 1, 0))
 		return
 	}
@@ -757,12 +795,17 @@ palette_accept :: proc() {
 	case .Branches:
 		if app.pal_sel < len(app.pal_items) {
 			item := app.pal_items[app.pal_sel]
-			remote := strings.has_prefix(item.label, "origin/")
+			at_origin := strings.has_prefix(item.label, "origin/")
 			if item.create do git_op(app.git, "Create Branch", {"switch", "-c", item.label})
 			else if app.git.status == nil || item.label != app.git.status.branch {
 				save_all()
-				git_op(app.git, "Switch", {"switch", remote ? item.label[7:] : item.label})
+				git_op(app.git, "Switch", {"switch", at_origin ? item.label[7:] : item.label})
 			}
+		}
+	case .Remotes:
+		if app.pal_sel < len(app.pal_items) {
+			item := app.pal_items[app.pal_sel]
+			open_remote(item.create ? remote_path(s) : item.path, remember = item.create)
 		}
 	case .New_File, .New_Folder, .Rename:
 		if s == "" do return
@@ -770,26 +813,26 @@ palette_accept :: proc() {
 		to := strings.concatenate({dir, "/", s}, context.temp_allocator)
 		if to == path do return
 		// A case-only rename finds the file itself, which is fine.
-		if os.exists(to) && !(mode == .Rename && strings.equal_fold(to, path)) {
+		if file_exists(to) && !(mode == .Rename && strings.equal_fold(to, path)) {
 			notify(fmt.tprintf("%s already exists", s), bad = true)
 			return
 		}
-		made := os.make_directory_all(mode == .New_Folder ? to : dir_name(to))
+		made := make_dirs(mode == .New_Folder ? to : dir_name(to))
 		#partial switch mode {
 		case .New_Folder:
-			if made != nil && !os.is_dir(to) {
+			if made != nil && !is_dir(to) {
 				notify(fmt.tprintf("Could not create %s: %s", s, error_text(made)), bad = true)
 				return
 			}
 		case .New_File:
-			if err := os.write_entire_file(to, []u8{}); err != nil {
+			if err := file_write(to, []u8{}); err != nil {
 				notify(fmt.tprintf("Could not create %s: %s", s, error_text(err)), bad = true)
 				return
 			}
 			open_file(to)
 		case .Rename:
 			save_all()
-			if err := os.rename(path, to); err != nil {
+			if err := file_rename(path, to); err != nil {
 				notify(fmt.tprintf("Could not rename %s: %s", base_name(path), error_text(err)), bad = true)
 				return
 			}
@@ -986,14 +1029,14 @@ command :: proc(c: Command, run := true) -> (ok: bool) {
 	st := app.git.status
 	switch c {
 	case .New_Folder:
-		if ok = app.root != ""; ok && run do open_palette(.New_Folder, path == "" ? base_dir() : os.is_dir(path) ? path : dir_name(path))
+		if ok = app.root != ""; ok && run do open_palette(.New_Folder, path == "" ? base_dir() : is_dir(path) ? path : dir_name(path))
 	case .Rename:
 		if ok = path != ""; ok && run do open_palette(.Rename, path)
 	case .Trash:
 		if ok = path != ""; ok && run do ask_trash(path)
 	case .Reveal:
 		if path == "" do path = strings.clone(active_path(), context.temp_allocator)
-		if ok = path != ""; ok && run do reveal_in_finder(path)
+		if ok = path != "" && !strings.has_prefix(path, "ssh://"); ok && run do reveal_in_finder(path)
 	case .Replace, .Replace_All:
 		b := active_buffer()
 		if ok = app.find_open && b != nil && !b.binary && len(app.find.text) > 0; ok && run do replace_one(c == .Replace_All)
@@ -1185,7 +1228,8 @@ handle_key :: proc(k: Key) -> bool {
 	if cmd && !ctrl do switch k.r {
 	case 'p': open_palette(.Files); return true
 	case 'o':
-		if p := choose_folder(); p != "" do open_path(p)
+		if shift do open_palette(.Remotes)
+		else if p := choose_folder(); p != "" do open_path(p)
 		return true
 	case 'n':
 		if app.root != "" do open_palette(.New_File, base_dir())
@@ -1208,7 +1252,7 @@ handle_key :: proc(k: Key) -> bool {
 		for len(app.closed) > 0 {
 			p := pop(&app.closed)
 			defer delete(p)
-			if os.is_file(p) {
+			if kind, _, _, _ := file_stat(p); kind == 'f' {
 				open_file(p)
 				break
 			}

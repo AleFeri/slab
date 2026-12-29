@@ -4,7 +4,7 @@ wait
 view git
 wait
 expect-item Button Commit All
-sh git config pull.rebase false; git clone -q ../remote.git ../other; cd ../other; git config user.name T; git config user.email t@e.com; sed -i '' 's/limit = 10/limit = 99/' src/app.ts; git commit -qam "Other limit"; git push -q
+sh git config pull.rebase false; git clone -q ../remote.git ../other; cd ../other; git config user.name T; git config user.email t@e.com; sed -i.bak 's/limit = 10/limit = 99/' src/app.ts; git commit -qam "Other limit"; git push -q
 sh git add -A; git commit -qm "Mine"
 wait
 sync

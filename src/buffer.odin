@@ -4,6 +4,7 @@ package slab
 // so there is no rope or piece table. Line starts and lexer states are patched per edit.
 
 import "core:bytes"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:time"
@@ -68,9 +69,10 @@ buffer_free :: proc(b: ^Buffer) {
 }
 
 // Reads a file, turning CRLF into LF when every line uses it. Mixed files keep their \r bytes.
-read_text :: proc(path: string, allocator := context.allocator) -> (data: []u8, crlf: bool, err: os.Error) {
-	raw := os.read_entire_file(path, allocator) or_return
-	return normalize_text(raw), has_crlf(raw), nil
+read_text :: proc(path: string, allocator := context.allocator) -> (data: []u8, crlf: bool, at: time.Time, err: os.Error) {
+	raw: []u8
+	raw, at = file_read(path, allocator) or_return
+	return normalize_text(raw), has_crlf(raw), at, nil
 }
 
 has_crlf :: proc(raw: []u8) -> bool {
@@ -96,12 +98,12 @@ is_binary :: proc(data: []u8) -> bool {
 }
 
 buffer_open :: proc(path: string) -> (b: ^Buffer, err: os.Error) {
-	data, crlf := read_text(path) or_return
+	data, crlf, at := read_text(path) or_return
 	b = new(Buffer)
 	buffer_init(b)
 	b.path = strings.clone(path)
 	b.crlf = crlf
-	b.disk_time, _ = os.modification_time_by_path(path)
+	b.disk_time = at
 	b.binary = is_binary(data)
 	b.lang = lang_from_path(path)
 	if !b.binary {
@@ -145,14 +147,15 @@ detect_indent :: proc(b: ^Buffer) {
 error_text :: proc(e: os.Error) -> string {
 	#partial switch e in e {
 	case os.General_Error: if e == .Not_Exist do return "the file or its folder does not exist"
+		else if e == .Broken_Pipe do return "the connection was lost" // see remote.odin
 	}
 	return strings.to_lower(os.error_string(e), context.temp_allocator)
 }
 
 buffer_save :: proc(b: ^Buffer, force := false) {
 	if b.path == "" || b.binary || !(b.dirty || force) do return
-	on_disk, err := os.modification_time_by_path(b.path)
-	if err == nil && on_disk != b.disk_time && !force {
+	h, there := remote(b.path)
+	if h == nil do if on_disk, err := os.modification_time_by_path(b.path); err == nil && on_disk != b.disk_time && !force {
 		b.conflict = true
 		return
 	}
@@ -165,7 +168,19 @@ buffer_save :: proc(b: ^Buffer, force := false) {
 		}
 		out = tmp[:]
 	}
-	b.save_error = os.write_entire_file(b.path, out) // keeps the inode, so links and permissions survive
+	if h != nil { // looks and writes in one go
+		done: []string
+		done, b.save_error = call(h, "save", there, force ? "" : fmt.tprint(time.to_unix_nanoseconds(b.disk_time)), string(out))
+		if b.save_error != nil do return
+		if done[0] == "changed" {
+			b.conflict = true
+			return
+		}
+		b.dirty, b.conflict = false, false
+		b.disk_time = time_in(done[1])
+		return
+	}
+	b.save_error = file_write(b.path, out)
 	if b.save_error != nil do return
 	b.dirty, b.conflict = false, false
 	b.disk_time, _ = os.modification_time_by_path(b.path)
@@ -173,13 +188,13 @@ buffer_save :: proc(b: ^Buffer, force := false) {
 
 // Picks up changes made by other programs. Only the differing middle is replaced, as one undoable edit.
 buffer_reload :: proc(b: ^Buffer, force := false) {
-	on_disk, err := os.modification_time_by_path(b.path)
+	_, _, on_disk, err := file_stat(b.path)
 	if err != nil || b.binary || (on_disk == b.disk_time && !force) do return
 	if b.dirty && !force {
 		b.conflict = true
 		return
 	}
-	data, crlf, bad := read_text(b.path, context.temp_allocator)
+	data, crlf, _, bad := read_text(b.path, context.temp_allocator)
 	if bad != nil || is_binary(data) do return
 	b.disk_time = on_disk
 	b.crlf = crlf

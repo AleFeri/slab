@@ -1,0 +1,50 @@
+# Only what is different with a folder on another computer. The other scripts run there too: test/run.sh remote
+
+# a computer that is not there
+key cmd+shift+o
+type me@nowhere:code
+key enter
+wait
+expect-notice Could not open /~/code on me@nowhere\nssh: Could not resolve hostname nowhere
+
+# the places in the file remotes: the folder, the repositories in it, then its other folders
+key cmd+shift+o
+wait
+expect-list work shop shop-api site notes
+type api
+wait
+expect-list shop-api
+key enter
+wait
+expect-repo shop-api
+expect-counts shop-api=1
+
+# the whole folder
+key cmd+shift+o
+wait
+key enter
+wait
+expect-repo shop
+expect-counts shop=0 shop-api=1 site=2
+
+# the connection ends with an edit not saved yet: it is kept, and saved once there is a new one
+open shop/README.md
+key cmd+up
+type kept 
+sh (sleep 0.2; kill $PPID) >/dev/null 2>&1 &
+sleep 500
+type and this 
+expect kept and this # shop\n
+sleep 1100
+wait
+expect-notice Connected to test@here again
+expect-file shop/README.md kept and this # shop\n
+expect-counts shop=1 shop-api=1 site=2
+
+# another program changed the file meanwhile: neither version is touched
+type mine 
+sh echo theirs > shop/README.md
+sleep 1100
+wait
+expect-file shop/README.md theirs\n
+expect kept and this mine # shop\n

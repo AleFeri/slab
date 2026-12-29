@@ -41,7 +41,7 @@ git switch -qc feature; echo more >> README.md; git commit -qam "Describe more"
 git switch -q main; echo '{}' > tsconfig.json; git add -A; git commit -qm "Add tsconfig"
 git merge -q --no-edit feature; git push -q
 echo local >> docs/notes.md; git add -A; git commit -qm "Local notes"
-sed -i '' 's/limit = 10/limit = 25/; s/i \* 2/i * 3/' src/app.ts
+sed -i.bak 's/limit = 10/limit = 25/; s/i \* 2/i * 3/' src/app.ts; rm src/app.ts.bak
 echo 'const fresh = 1;' > src/new.ts
 rm package.json
 mkdir node_modules; echo x > node_modules/x.js

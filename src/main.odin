@@ -6,6 +6,7 @@ package slab
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -66,6 +67,13 @@ win: struct {
 	wake_pending: bool,
 	drag_window: bool, // asked for by a click on the title bar
 	open_dialog: bool,
+	link:      ^CA.DisplayLink, // ticks with the display while something scrolls
+	linked:    bool,   // it runs: frames wait for the next tick
+	ticked:    bool,
+	idle:      int,    // ticks since the last movement
+	pad:       [2]f32, // pixels still to go, from a trackpad
+	wheel:     [2]f32, // and from the clicks of a mouse wheel
+	part:      [2]f32, // of a pixel, too little to show yet
 }
 
 fatal :: proc(msg: string) -> ! {
@@ -182,11 +190,54 @@ handle_event :: proc(ev: ^NS.Event) {
 	case .ScrollWheel:
 		if !mine do break
 		input.mouse = mouse_pos(ev)
-		k: f32 = ev->hasPreciseScrollingDeltas() ? 1 : 20
-		input.scroll += {f32(ev->scrollingDeltaX()) * k, f32(ev->scrollingDeltaY()) * k}
-		win.redraw = true
+		d := [2]f32{f32(ev->scrollingDeltaX()), f32(ev->scrollingDeltaY())}*gfx.backing
+		if ev->hasPreciseScrollingDeltas() do win.pad += d
+		else do for v, i in d {
+			if v*win.wheel[i] < 0 do win.wheel[i] = 0 // turned back
+			win.wheel[i] += v*20
+		}
+		win.idle = 0
+		if !win.linked {
+			win.linked, win.ticked = true, false
+			win.link->setPaused(false)
+		}
 	}
 	win.app->sendEvent(ev)
+}
+
+// Once per refresh of the display while something scrolls. Events come at their own pace: with a frame for each, some
+// refreshes would show two steps and others none. So each tick goes a part of the way that is left. That is most of it
+// for a trackpad, which has to stay with the finger, and less for a wheel, whose clicks are far apart.
+scroll_tick :: proc "c" (self: id, cmd: SEL, link: ^CA.DisplayLink) {
+	context = win.ctx
+	win.idle += 1
+	dt := f32(link->targetTimestamp() - link->timestamp())
+	ease :: proc(left: ^[2]f32, k: f32) {
+		for &v, i in left {
+			step := abs(v) < 1 ? v : v*k
+			win.part[i] += step
+			v -= step
+		}
+	}
+	ease(&win.pad, 1 - math.exp(-dt/0.008))
+	ease(&win.wheel, 1 - math.exp(-dt/0.04))
+	// whole pixels, the rest is for a later tick: rounded away, a slow scroll would stick
+	if px := ([2]f32{math.trunc(win.part.x), math.trunc(win.part.y)}); px != {} {
+		win.part -= px
+		input.scroll += px/gfx.scale
+		win.redraw = true
+		win.idle = 0
+	}
+	if win.idle > 12 {
+		win.linked = false
+		win.part = {}
+		link->setPaused(true)
+		gfx_trim()
+	}
+	if win.redraw {
+		win.ticked = true
+		wake_main()
+	}
 }
 
 popup_menu :: proc(items: []string) -> int { // index or -1
@@ -269,6 +320,10 @@ choose_folder :: proc() -> string {
 }
 
 move_to_trash :: proc(path: string) -> bool {
+	if h, there := remote(path); h != nil {
+		_, err := call(h, "trash", there)
+		return err == nil
+	}
 	if win.headless do return os.rename(path, session_path(base_name(path))) == nil
 	ok, _ := NS.FileManager.defaultManager()->trashItemAtURL(NS.URL.fileURLWithPath(nsstr(path)), nil)
 	return bool(ok)
@@ -315,6 +370,7 @@ make_view_class :: proc() -> ObjC.Class {
 		frame_build()
 		gfx_present(true)
 	}), "v@:{CGSize=dd}")
+	add(cls, "scrollTick:", rawptr(scroll_tick), "v@:@")
 	add(cls, "viewDidChangeBackingProperties", rawptr(proc "c" (self: id, cmd: SEL) {
 		context = win.ctx
 		if win.view == nil do return
@@ -389,12 +445,21 @@ make_view_class :: proc() -> ObjC.Class {
 		on_activate()
 		redraw()
 	}), "v@:@")
-	add(cls, "application:openFile:", rawptr(proc "c" (self: id, cmd: SEL, app: id, name: ^NS.String) -> bool {
+	add(cls, "application:openURLs:", rawptr(proc "c" (self: id, cmd: SEL, app: id, urls: ^NS.Array) { // files, or ssh://
 		context = win.ctx
-		open_path(name->odinString())
+		for i in 0 ..< urls->count() {
+			url := (^NS.URL)(urls->object(i))
+			s := url->absoluteString()->odinString()
+			path := url->path()->odinString() // without %20
+			if strings.has_prefix(s, "ssh://") {
+				host := s[6:]
+				if slash := strings.index_byte(host, '/'); slash >= 0 do host = host[:slash]
+				path = strings.concatenate({"ssh://", host, path}, context.temp_allocator)
+			}
+			open_path(path)
+		}
 		redraw()
-		return true
-	}), "c@:@@")
+	}), "v@:@@")
 
 	// NSTextInputClient: what dead keys, accents and input methods need
 	add(cls, "insertText:replacementRange:", rawptr(proc "c" (self: id, cmd: SEL, s: id, r: NS._NSRange) {
@@ -493,6 +558,7 @@ make_menu :: proc() {
 	press(m, "New File…", "n")
 	run(m, "New Folder…", .New_Folder)
 	press(m, "Open…", "o")
+	press(m, "Open Remote…", "o", {.Cmd, .Shift})
 	line(m)
 	press(m, "Save", "s")
 	press(m, "Close Tab", "w")
@@ -580,6 +646,7 @@ main :: proc() {
 		}
 	}
 	win.headless = script != ""
+	is_main = true
 
 	{
 		NS.scoped_autoreleasepool()
@@ -631,6 +698,10 @@ main :: proc() {
 		win.app->setDelegate((^NS.ApplicationDelegate)(view))
 		NS.Workspace.sharedWorkspace()->notificationCenter()->addObserver(id(view), intrinsics.objc_find_selector("displayOptionsChanged:"), NS.WorkspaceAccessibilityDisplayOptionsDidChangeNotification, nil)
 		win.view = view
+		win.link = intrinsics.objc_send(^CA.DisplayLink, view, "displayLinkWithTarget:selector:", id(view), intrinsics.objc_find_selector("scrollTick:"))
+		intrinsics.objc_send(nil, win.link, "retain")
+		win.link->setPaused(true)
+		win.link->addToRunLoop(NS.RunLoop.mainRunLoop(), NS.DefaultRunLoopMode)
 
 		fit_window()
 		win.window->makeFirstResponder(view)
@@ -658,7 +729,7 @@ main :: proc() {
 		NS.scoped_autoreleasepool()
 		until := forever
 		if win.wake_at != {} do until = NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(max(time.duration_seconds(time.tick_diff(time.tick_now(), win.wake_at)), 0)))
-		if win.redraw do until = past
+		if win.redraw && (!win.linked || win.ticked) do until = past
 		ev := win.app->nextEventMatchingMask(NS.EventMaskAny, until, NS.DefaultRunLoopMode, true)
 		for ev != nil {
 			handle_event(ev)
@@ -674,8 +745,8 @@ main :: proc() {
 			input.down = false
 			if p := choose_folder(); p != "" do open_path(p)
 		}
-		if win.redraw {
-			win.redraw = false
+		if win.redraw && (!win.linked || win.ticked) {
+			win.redraw, win.ticked = false, false
 			frame_build()
 			gfx_present(false)
 			#partial switch win.cursor {

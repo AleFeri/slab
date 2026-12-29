@@ -151,6 +151,8 @@ ui :: proc() {
 		title = app.git.name
 		if app.git.status != nil do title = fmt.tprintf("%s — %s", title, app.git.status.branch_shown)
 	}
+	if h, _ := remote(app.root); h != nil do title = fmt.tprintf("%s — %s%s", title, host_label(h), h.trying || h.tries > 0 ? ", not connected" : "")
+	if app.opening != "" do title = fmt.tprintf("Connecting to %s…", app.opening)
 	text(FONT_UI, title, max((w - text_width(FONT_UI, title))*0.5, 80), 0, TITLE_H, theme.dim, w - 44)
 	// left of 80 are the close, minimize and zoom buttons
 	if icon_button("sidebar.right", app.side_hidden ? "Show Sidebar" : "Hide Sidebar", {w - 35, 4, 28, 24}, 13, keys = "⌘B") do app.side_hidden = !app.side_hidden
@@ -512,6 +514,7 @@ welcome_ui :: proc(r: Rect) {
 	y += 60
 	if app.root == "" {
 		if button("Open a File or Folder…", {x + 10, y + 4, w - 20, 30}, keys = "⌘O") do win.open_dialog = true
+		if button("Open Remote…", {x + 10, y + 42, w - 20, 30}, keys = "⇧⌘O") do open_palette(.Remotes)
 		return
 	}
 	fill({x + 10, y, w - 20, 1}, theme.border)
@@ -1103,16 +1106,35 @@ diff_halves :: proc(d: ^Diff) -> bool {
 
 diff_ui :: proc(d: ^Diff, r: Rect) {
 	r := r
-	changes := 0
-	for row, i in d.rows do if row.changed && (i == 0 || !d.rows[i - 1].changed) do changes += 1
+	header := r
+	changes, adds, dels := 0, 0, 0
+	for row, i in d.rows do if row.changed {
+		if i == 0 || !d.rows[i - 1].changed do changes += 1
+		if row.l >= 0 do dels += 1
+		if row.r >= 0 do adds += 1
+	}
 	rel := under(d.path, app.multi ? app.root : d.repo) ? d.path[len(app.multi ? app.root : d.repo) + 1:] : d.path
 	add_item(r, fmt.tprintf("%s, %s, %d change%s", rel, d.label, changes, changes == 1 ? "" : "s"), .Text)
-	what := !d.loaded ? d.label : d.binary ? fmt.tprintf("%s  ·  binary", d.label) : changes == 0 ? fmt.tprintf("%s  ·  no differences", d.label) : fmt.tprintf("%s  ·  %d change%s", d.label, changes, changes == 1 ? "" : "s")
+	what := !d.loaded ? d.label : d.binary ? fmt.tprintf("%s  ·  binary", d.label) : changes == 0 ? fmt.tprintf("%s  ·  no differences", d.label) : d.label
 	gutter := gutter_width(max(len(d.side[0].lines), len(d.side[1].lines)))
 	// Halves are for when the lines around changes fit in them, or get 120 columns, or when asked for. A new or a deleted file has only one side.
 	d.roomy = gutter + f32(min(d.longest, 120) + 1)*gfx.cell <= r.w*0.5
 	d.both = d.loaded && !d.binary && len(d.side[0].text) > 0 && len(d.side[1].text) > 0
 	right := r.x + r.w - (d.both ? 138 : 106)
+	// Left of the buttons: added and removed lines, then which change of how many. That is drawn last, when it is known what is in view.
+	every := fmt.tprintf("%d change%s", changes, changes == 1 ? "" : "s")
+	count_right := right
+	if changes > 0 {
+		right -= max(text_width(FONT_UI, every), text_width(FONT_UI, fmt.tprintf("%d of %d", changes, changes))) + 14
+		added, removed := adds > 0 ? fmt.tprintf("+%d", adds) : "", dels > 0 ? fmt.tprintf("−%d", dels) : ""
+		w := text_width(FONT_SMALL, added) + text_width(FONT_SMALL, removed) + (added != "" && removed != "" ? 6 : 0)
+		if right - w - r.x > 220 { // the name needs the room more
+			x := right - w
+			if added != "" do x = text(FONT_SMALL, added, x, r.y, 30, theme.added, middle = true) + 6
+			text(FONT_SMALL, removed, x, r.y, 30, theme.deleted, middle = true)
+			right -= w + 14
+		}
+	}
 	name_right := max(right - text_width(FONT_SMALL, what) - 16, r.x + 16 + (right - r.x - 16)*0.4)
 	x := text(FONT_UI, base_name(rel), r.x + 16, r.y, 30, theme.bright, name_right, middle = true)
 	if s := dir_name(rel); s != "" && s != "." && x + 40 < name_right do x = text(FONT_SMALL, s, x + 8, r.y, 30, theme.dim, name_right, middle = true)
@@ -1163,12 +1185,32 @@ diff_ui :: proc(d: ^Diff, r: Rect) {
 	fits := int((r.h - 10)/lh) // rows, above the scrollbar
 	limit := f32(max(len(d.rows) <= fits ? 0 : len(d.rows) - fits/2, 0))*lh // the last row can go up to the middle
 	content := limit + r.h
-	bar: f32 = limit > 0 ? 10 : 0 // the text is not below the scrollbar
+	marked := limit > 0 && d.both // the changes are on the scrollbar. All of a new or a deleted file is one
+	bar: f32 = marked ? 14 : limit > 0 ? 10 : 0 // the text is not below the scrollbar
+	thumb := max(r.h*r.h/content, 28)
+	mark_scale := (r.h - thumb)/max(limit, 1)*lh // from rows to the scrollbar, so that a mark is at the thumb when it is in view
 	opened := !d.jumped && len(d.rows) > 0
 	if opened {
 		d.jumped = true
 		d.at, jump = -1, 1
 	} else if top := int(d.scroll.y/lh); d.at < top || d.at > top + fits do d.at = jump > 0 ? top - 1 : top // it was scrolled away
+	if marked && clicked({r.x + r.w - bar, r.y, bar, r.h}) {
+		mouse := input.mouse.y - r.y
+		at := d.scroll.y/lh*mark_scale
+		near: f32 = 4
+		if mouse < at || mouse >= at + thumb do for row, i in d.rows { // the thumb can be dragged, also where it covers a mark
+			if !row.changed do continue
+			y := f32(i)*mark_scale
+			if off := max(y - mouse, mouse - y - max(mark_scale, 4), 0); off < near {
+				near = off
+				d.at = i
+				for d.at > 0 && d.rows[d.at - 1].changed do d.at -= 1
+				d.at -= 1 // the next one from here
+				jump = 1
+				input.pressed = false
+			}
+		}
+	}
 	moved := false
 	if jump != 0 do for i := d.at + jump; i >= 0 && i < len(d.rows); i += jump {
 		if !d.rows[i].changed || i > 0 && d.rows[i - 1].changed do continue
@@ -1292,6 +1334,34 @@ diff_ui :: proc(d: ^Diff, r: Rect) {
 	if on_split do fill({r.x + half - 1, r.y, 3, r.h}, theme.accent)
 	else if !stacked do fill({r.x + half, r.y, 1, r.h}, theme.border)
 	if wide > r.w do fill({r.x, r.y + r.h - 10, r.w, 10}, theme.editor)
+	if marked {
+		fill({r.x + r.w - bar, r.y, bar, r.h}, theme.panel)
+		fill({r.x + r.w - bar, r.y, 1, r.h}, theme.border)
+	}
+	current := 0
+	for i, n := 0, 0; i < len(d.rows); i += 1 {
+		if !d.rows[i].changed do continue
+		start, old_side, new_side := i, false, false
+		for ; i < len(d.rows) && d.rows[i].changed; i += 1 {
+			old_side |= d.rows[i].l >= 0
+			new_side |= d.rows[i].r >= 0
+		}
+		n += 1
+		on := start == d.at && start >= int(d.scroll.y/lh) && f32(start)*lh < d.scroll.y + r.h
+		if on do current = n
+		if !marked do continue
+		y := r.y + math.round(f32(start)*mark_scale)
+		h := max(math.round(f32(i - start)*mark_scale), 4)
+		fill({r.x + r.w - 11, y, 9, h}, old_side && new_side ? theme.modified : old_side ? theme.deleted : theme.added, 1)
+		if on do outline({r.x + r.w - 13, y - 2, 13, h + 4}, theme.bright, 2, 1)
+	}
+	if changes > 0 {
+		clip := gfx.clip
+		gfx.clip = old
+		s := current > 0 ? fmt.tprintf("%d of %d", current, changes) : every
+		text(FONT_UI, s, count_right - text_width(FONT_UI, s), header.y, 30, theme.bright)
+		gfx.clip = clip
+	}
 	scrollbar(r, &d.scroll.y, content)
 	scrollbar({r.x, r.y, r.w - bar, r.h}, &d.scroll.x, wide - bar, true)
 	if open do open_file(strings.clone(d.path, context.temp_allocator))
@@ -1994,7 +2064,7 @@ graph_ui :: proc(r: Rect) {
 palette_ui :: proc() {
 	if app.pal_dirty do palette_update()
 	w := min(f32(620), gfx.size.x - 40)
-	list_mode := app.pal_mode == .Files || app.pal_mode == .Branches || app.pal_mode == .Repos
+	list_mode := app.pal_mode == .Files || app.pal_mode == .Branches || app.pal_mode == .Repos || app.pal_mode == .Remotes
 	SHOWN :: 14
 	PAL_ROW :: 24
 	typed := strings.trim_space(string(app.pal.text[:]))
@@ -2008,6 +2078,12 @@ palette_ui :: proc() {
 			note = b == nil ? "No file is open" : len(typed) == 1 ? fmt.tprintf("Type a line from 1 to %d", len(b.lines)) : fmt.tprintf("Go to line %d", clamp(parse_uint(typed[1:]), 1, len(b.lines)))
 		} else if app.files == nil && app.root != "" do note = "Listing files…"
 		else do note = app.root == "" ? "No folder is open" : "No matching files"
+	case .Remotes:
+		hint, note = "Open a folder on another computer, or type user@host:folder", len(app.remotes) == 0 ? "Type where your repositories are, such as user@host:code" : "No matching folders"
+		for j in app.remotes do if len(j.files) == 0 && j.gen >= 0 {
+			h, _ := remote(j.repo)
+			note = fmt.tprintf("Connecting to %s…", host_label(h))
+		}
 	case .Repos: hint, note = "Switch to a repository", "No matching repositories"
 	case .Branches: hint, note = "Switch to a branch, or type a new name", app.branches == nil ? "Listing branches…" : "No other branches"
 	case .New_File: hint = fmt.tprintf("New file in %s", base_name(app.pal_path))
@@ -2045,6 +2121,9 @@ palette_ui :: proc() {
 			case .Repos:
 				if s := item.repo.status; s != nil do more = len(s.changes) == 0 ? s.branch_shown : fmt.tprintf("%s, %d changed", s.branch_shown, len(s.changes))
 				if item.repo == app.git do more = more == "" ? "current" : fmt.tprintf("%s, current", more)
+			case .Remotes:
+				more = item.more
+				if item.create do label = fmt.tprintf("Open “%s” and keep it in this list", typed)
 			case .Branches:
 				if item.create do label = fmt.tprintf("Create branch “%s”", item.label)
 				else if app.git.status != nil && item.label == app.git.status.branch do more = "current"
