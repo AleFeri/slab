@@ -580,6 +580,12 @@ status_ui :: proc(r: Rect, note: bool) {
 	}
 	if app.op_running != "" do x = text(FONT_SMALL, fmt.tprintf("%s…", app.op_running), x + 7, r.y, r.h, theme.text)
 	else if b := active_buffer(); app.leave && b != nil && !b.binary do x = text(FONT_SMALL, "Tab leaves the text", x + 7, r.y, r.h, theme.text)
+	if u := update; u.version != "" {
+		say := fmt.tprintf(u.busy || u.ready ? "Updating to slab %s…" : "slab %s is available", u.version)
+		hit: bool
+		x, hit = item(say, say, "Update slab", x, r, 220, "arrow.down.circle")
+		if hit do update.ask = true
+	}
 	if note do x = text(FONT_SMALL, app.notice, x + 7, r.y, r.h, theme.bright)
 	if b := active_buffer(); b != nil && !b.binary {
 		line := line_at(b, b.cursor)

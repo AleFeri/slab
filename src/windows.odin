@@ -212,6 +212,7 @@ job_orphaned :: proc(j: ^Job) {
 	jobs.pending -= 1
 	enter(mac.front)
 	if j.kind == .Connect && j.n == 1 do reconnected(j)
+	if j.kind == .Update do update_finished(j)
 	if j.kind == .Op && !j.ok && j.what != "Fetch" {
 		why := git_reason(j.message)
 		notify(fmt.tprintf("%s failed in %s\n%s", j.what, base_name(j.repo), why != "" ? why : j.message), bad = true, more = why != "" ? j.message : "")

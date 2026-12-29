@@ -435,6 +435,7 @@ make_view_class :: proc() -> ObjC.Class {
 		if item->action() == intrinsics.objc_find_selector("menuCommand:") {
 			c := Command(item->tag())
 			if c == .Match_Case do item->setState(app.match_case ? 1 : 0)
+			if c == .Auto_Updates do item->setState(updates_on() ? 1 : 0)
 			if d := active_diff(); c == .Side_By_Side do item->setState(d != nil && diff_halves(d) ? 1 : 0)
 			if st := app.git.status; st != nil && st.joining != .No {
 				merge := st.joining == .Merge
@@ -611,6 +612,8 @@ make_menu :: proc() {
 	line :: proc(m: ^NS.Menu) {m->addItem(NS.MenuItem.separatorItem())}
 	m := sub(bar, "slab")
 	item(m, "About slab", "orderFrontStandardAboutPanel:", "")
+	run(m, "Check for Updates…", .Check_Updates)
+	run(m, "Check Automatically", .Auto_Updates)
 	line(m)
 	item(m, "Hide slab", "hide:", "h")
 	item(m, "Hide Others", "hideOtherApplications:", "h", {.Cmd, .Alt})
@@ -799,10 +802,17 @@ main :: proc() {
 	args := os.args[1:]
 	script: string
 	target: string
+	updated: bool
 	for i := 0; i < len(args); i += 1 {
 		if args[i] == "--script" && i + 1 < len(args) {
 			script = args[i + 1]
 			i += 1
+		} else if args[i] == "--version" {
+			NS.scoped_autoreleasepool()
+			fmt.println(app_version())
+			return
+		} else if args[i] == "--updated" {
+			updated = true
 		} else if !strings.has_prefix(args[i], "-") {
 			target = args[i]
 		}
@@ -856,6 +866,7 @@ main :: proc() {
 			fmt.eprintfln("%.1f %d %d", f64(time.to_unix_nanoseconds(time.now()) - i64(parse_uint(t0))) / 1e6, int(f32(gfx.px.x)/gfx.backing), int(f32(gfx.px.y)/gfx.backing))
 		}
 		make_menu()
+		if updated do notify(fmt.tprintf("slab is now version %s", app_version()))
 		mac.app->finishLaunching()
 		mac.app->activate()
 		windows_restore()

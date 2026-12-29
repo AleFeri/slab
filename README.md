@@ -13,6 +13,10 @@ open at that size adds about 45 MB. The first launch after a build is slower.
 Unzip it and move slab to Applications. It is not notarized by Apple, so macOS blocks the first launch: try to open it
 once, then allow it under System Settings → Privacy & Security → Open Anyway. Or build it yourself, below.
 
+slab asks GitHub at most once a day whether there is a new version, and says so in the status bar. Nothing is downloaded before
+you click there and agree; then slab updates itself and opens again where you were. Check for Updates and Check Automatically,
+which turns this off, are in the slab menu. After an update macOS may ask again whether slab may open your folders.
+
 Git features need git, which comes with the Xcode command line tools (`xcode-select --install`).
 Code is shown in [JetBrains Mono](https://www.jetbrains.com/lp/mono/) if it is installed, otherwise in Menlo.
 
@@ -115,6 +119,7 @@ Replace All changes files that are not open directly on disk, in the background;
 - `app.odin` state and commands. `buffer.odin` text and undo. `highlight.odin` a hand-written highlighter.
 - `project.odin` background jobs: git, search, file list, file watching. `diff.odin` line and word diffs.
 - `remote.odin` files and git on another computer: one ssh for each, which runs `remote.py` there.
+- `update.odin` new versions from the releases on GitHub. It needs the zip that `release.sh` makes, with the version in `build.sh`.
 - `test.odin` runs `test/*.txt` through the same input and drawing code, without a window.
 
 Session files live in the folder `SLAB_STATE` names, or Application Support.

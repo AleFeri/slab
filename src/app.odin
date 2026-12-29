@@ -379,6 +379,7 @@ save_all :: proc() {
 
 on_activate :: proc() {
 	win.unseen = false
+	update_due()
 	app.disk_files = true
 	refresh_git(app.git) // the others are watched, checking them all each time would cost too much
 }
@@ -402,6 +403,16 @@ apps_tick :: proc() {
 	for i := 0; i < len(mac.windows); i += 1 { // a tick can open one
 		enter(mac.windows[i])
 		app_tick()
+	}
+	enter(mac.front)
+	if update.ask {
+		update.ask = false
+		update_ask()
+	}
+	if update.ready {
+		idle := true
+		for w in mac.windows do if w.app.op_running != "" do idle = false
+		if idle && update_install() do os.exit(0)
 	}
 }
 
@@ -1087,7 +1098,7 @@ current_change :: proc() -> (r: ^Repo, c: Change) {
 }
 
 // The commands of the menu bar that have no key everywhere. Without run it only says whether there is something to do.
-Command :: enum {New_Folder, Rename, Trash, Reveal, Replace, Replace_All, Replace_In_Files, Match_Case, Commit, Abort, Sync, Branches, Stage, Unstage, Discard, Stage_All, Unstage_All, Discard_All, Refresh, Collapse_All, Side_By_Side, Close_Others, Close_All}
+Command :: enum {New_Folder, Rename, Trash, Reveal, Replace, Replace_All, Replace_In_Files, Match_Case, Commit, Abort, Sync, Branches, Stage, Unstage, Discard, Stage_All, Unstage_All, Discard_All, Refresh, Collapse_All, Side_By_Side, Close_Others, Close_All, Check_Updates, Auto_Updates}
 
 command :: proc(c: Command, run := true) -> (ok: bool) {
 	if run && app.pal_mode != .None do close_palette()
@@ -1160,6 +1171,10 @@ command :: proc(c: Command, run := true) -> (ok: bool) {
 		if ok = len(app.tabs) > 1; ok && run do for i := len(app.tabs) - 1; i >= 0; i -= 1 do if i != app.active do close_tab(i)
 	case .Close_All:
 		if ok = len(app.tabs) > 0; ok && run do for i := len(app.tabs) - 1; i >= 0; i -= 1 do close_tab(i)
+	case .Check_Updates:
+		if ok = update_app() != "" && !update.busy; ok && run do update_check(asked = true)
+	case .Auto_Updates:
+		if ok = update_app() != ""; ok && run do updates_switch()
 	case .Stage_All, .Discard_All, .Unstage_All:
 		if st != nil do for f in st.changes {
 			if c == .Unstage_All ? f.x != ' ' && f.x != '?' && !is_conflict(f) : f.y != ' ' do ok = true

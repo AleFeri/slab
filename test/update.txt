@@ -1,0 +1,71 @@
+# slab replaces itself: 1.9 is installed, and each release here is a zip in ../releases
+wait
+
+# an answer that makes no sense, nothing new, and an older one
+sh echo '<html>' > ../releases/latest.json
+menu Check_Updates
+wait
+expect-notice Could not look for a new version: GitHub gave an unexpected answer
+sh ../release.sh 1.9
+menu Check_Updates
+wait
+expect-notice slab 1.9 is the newest version
+sh ../release.sh 1.8
+menu Check_Updates
+wait
+expect-notice slab 1.9 is the newest version
+
+# 1.10 is newer than 1.9. No means no, but it stays in the status bar
+sh ../release.sh 1.10
+confirm no
+menu Check_Updates
+wait
+expect-text slab 1.10 is available
+sh test "$(../apps/slab.app/Contents/MacOS/slab --version)" = 1.9
+confirm yes
+
+# damaged on the way
+sh echo x >> ../releases/slab.zip
+use slab 1.10 is available
+wait
+expect-notice Could not update slab: the download is damaged
+
+# another app, one that was changed after it was signed, and one that says it is another version
+sh ../release.sh 1.10 local.other
+menu Check_Updates
+wait
+expect-notice Could not update slab: the download is not a working slab
+sh ../release.sh 1.10; cd ../new; echo x >> slab.app/Contents/Resources/slab.icns; ditto -c -k --keepParent slab.app ../releases/slab.zip
+sh cd ../releases; sed -i '' "s/sha256:[0-9a-f]*/sha256:$(shasum -a 256 slab.zip | cut -d' ' -f1)/" latest.json
+menu Check_Updates
+wait
+expect-notice Could not update slab: the download is not a working slab
+sh ../release.sh 1.10; sed -i '' s/v1.10/v1.11/ ../releases/latest.json
+menu Check_Updates
+wait
+expect-notice Could not update slab: the download is not a working slab
+
+# a folder it may not write to
+sh ../release.sh 1.10; chmod a-w ../apps
+menu Check_Updates
+wait
+sh chmod u+w ../apps
+expect-notice Could not update slab: cannot write to the folder “apps”: permission denied
+
+# none of these touched the app or left anything behind
+sh test "$(../apps/slab.app/Contents/MacOS/slab --version)" = 1.9; test "$(ls -A ../apps)" = slab.app
+
+# the real thing, with an edit that is not saved yet
+open README.md
+type new 
+# every window offers it, and the one that asked may be closed while it loads
+open ../releases
+wait
+expect-windows work releases*
+expect-text slab 1.10 is available
+use slab 1.10 is available
+key cmd+shift+w
+expect-windows work*
+wait
+sh test "$(../apps/slab.app/Contents/MacOS/slab --version)" = 1.10; test "$(ls -A ../apps)" = slab.app
+sh codesign --verify --strict ../apps/slab.app; grep -q '^new # Fixture' README.md
