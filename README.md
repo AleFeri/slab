@@ -35,7 +35,7 @@ Needs macOS 14 or later (only tried on Apple silicon), [Odin](https://odin-lang.
 |---|---|
 | ⌘P, ⌃G | go to file, go to line |
 | ⌘R | switch repository, when the folder holds several |
-| ⌃R, ⌘\`, ⇧⌘\` | switch project, next and previous window |
+| ⌃R, ⌘\`, ⇧⌘\` | switch project, next and previous window (or the shortcut macOS has for that, such as ⌘\\ on Italian keyboards) |
 | ⌘O, ⌘N | open folder or file, new file (`a/b/c.ts` makes the folders) |
 | ⇧⌘O | open a repository on another computer |
 | ⌘F, ⌘G, ⇧⌘G | find in the file or the diff, next, previous; without find, the next and previous change of a diff |

@@ -66,6 +66,8 @@ mac: struct {
 	restore:   [dynamic]string, // projects still to open at the start
 	projects:  [dynamic]string, // that were open once, the latest first
 	menu_pick: int,
+	next_code: u16,  // the key of the system for the next window, such as ⌘\ on Italian keyboards
+	next_mods: Mods, // none when it is not known
 	headless:  bool,
 	wake_pending: bool,
 }
@@ -695,6 +697,20 @@ make_menu :: proc() {
 	line(m)
 	press(m, "Next Project", "`")
 	press(m, "Previous Project", "`", {.Cmd, .Shift})
+	// Shortcut 27 of the system settings is "Move focus to next window": a character, a key code and modifiers
+	keys := intrinsics.objc_send(^NS.Dictionary, NS.UserDefaults.standardUserDefaults(), "persistentDomainForName:", NS.AT("com.apple.symbolichotkeys"))
+	on := (^NS.Number)(intrinsics.objc_send(id, keys, "valueForKeyPath:", NS.AT("AppleSymbolicHotKeys.27.enabled")))
+	key := (^NS.Array)(intrinsics.objc_send(id, keys, "valueForKeyPath:", NS.AT("AppleSymbolicHotKeys.27.value.parameters")))
+	if on != nil && bool(on->boolValue()) && key != nil && key->count() == 3 {
+		n: [3]int
+		for &v, i in n do v = int((^NS.Number)(key->object(NS.UInteger(i)))->integerValue())
+		mac.next_code, mac.next_mods = u16(n[1]), mods_from(transmute(NS.EventModifierFlags)n[2])
+		if n[0] > ' ' && n[0] < 0x7f do for i in 1 ..= 2 { // shown as the user knows it
+			it := m->itemAtIndex(m->numberOfItems() - NS.Integer(i))
+			it->setKeyEquivalent(nsstr(fmt.tprintf("%c", rune(n[0]))))
+			it->setKeyEquivalentModifierMask(transmute(NS.EventModifierFlags)n[2] + (i == 1 ? {.Shift} : {}))
+		}
+	}
 	mac.app->setWindowsMenu(m)
 	mac.app->setMainMenu(bar)
 }

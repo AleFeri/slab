@@ -1288,6 +1288,10 @@ handle_key :: proc(k: Key) -> bool {
 		app.tab_reveal = true
 		return true
 	}
+	if mac.next_mods != {} && k.code == mac.next_code && k.mods - {.Shift} == mac.next_mods - {.Shift} {
+		window_next(k.mods == mac.next_mods ? 1 : -1)
+		return true
+	}
 	if cmd && k.code == 50 { // the key that has ` on some keyboards, and < on others
 		window_next(shift ? -1 : 1)
 		return true
