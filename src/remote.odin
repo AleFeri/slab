@@ -252,6 +252,7 @@ connect :: proc(h: ^Host) -> (why: string) {
 	sync.lock(&h.mutex)
 	h.from, h.process, h.state, h.heard = from, p, .Up, time.tick_now()
 	sync.unlock(&h.mutex)
+	context.allocator = runtime.heap_allocator() // the thread outlives this job, and the arena that goes with it
 	thread.run_with_poly_data(h, host_reader)
 	return ""
 }
